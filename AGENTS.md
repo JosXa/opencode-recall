@@ -19,7 +19,7 @@ Use `node:*` imports for Node built-ins. Do not introduce `bun:*` imports or glo
 
 - Version bump should be determined from conventional commits.
 - No Changesets setup: bump `package.json`, then explicitly dispatch `.github/workflows/release.yml` for that version.
-- Keep the package name `@josxa/opencode-recall`; OpenCode V2 prereleases use the main-line version suffixed exactly `-opencode-v2`.
+- Keep the package name `@josxa/opencode-recall`. `main` is the OpenCode V2 line and publishes plain semver versions under the npm `latest` tag. The `v1` branch holds the OpenCode V1 line (1.x) and gets no new releases unless the user asks.
 - Trusted publishing must stay tokenless: `.github/workflows/release.yml` uses `permissions.id-token: write` and `npm publish --provenance --access public`. Do not add an `NPM_TOKEN` secret for normal releases.
 - npm trusted publishing must point at owner `JosXa`, repository `opencode-recall`, workflow filename `release.yml` (file `.github/workflows/release.yml`), environment `npm`, and package `@josxa/opencode-recall`.
 
@@ -27,7 +27,7 @@ NEVER ask user for release notes content. Generate release notes from commits wh
 
 ## CI Pipeline Quirks
 
-OpenCode V2 prereleases are published only by explicitly dispatching `release.yml` from the `opencode-v2` branch with the exact package version. The workflow does not create tags or GitHub releases.
+Releases are published only by explicitly dispatching `release.yml` from `main` with the exact package version. The workflow does not create tags or GitHub releases.
 
 **Dirty worktrees on explicit git/release requests.** If user explicitly asks to commit, push, or release, proceed with relevant changes. Do NOT refuse only because the worktree is dirty. Leave unrelated dirty files from other authors/sessions untouched unless user explicitly asks. For explicit release requests, create needed commit(s) first, then continue the release flow.
 
