@@ -125,6 +125,13 @@ Autocomplete is off by default. Turn it on in the server plugin registration
 }
 ```
 
+`autocompleteModel` takes `provider/model` with an optional `#variant`, such as
+`claude/sonnet-5.5#low`; it defaults to `openai/gpt-6-luna-fast`. Typing
+suggestions go through a provider's `josxa.generate.<provider>` RPC when a plugin
+registers one, so providers that authenticate in session hooks still work.
+The claude-provider plugin registers `josxa.generate.claude`. Other providers use
+OpenCode's stateless generation.
+
 Also register the same package in the TUI configuration (`cli.json`) so the
 prompt can show suggestions. The TUI follows the connected server: while the
 server leaves autocomplete off, or does not load Recall at all, the TUI shows
