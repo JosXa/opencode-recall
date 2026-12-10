@@ -1,10 +1,10 @@
-name: Publish OpenCode V2 prerelease
+name: Publish release
 
 on:
   workflow_dispatch:
     inputs:
       expected_version:
-        description: Exact package version to publish (must end in -opencode-v2)
+        description: Exact package version to publish
         required: true
         type: string
 
@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   publish:
-    if: github.ref == 'refs/heads/opencode-v2'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: npm
     steps:
@@ -38,7 +38,7 @@ jobs:
       - name: Install npm with trusted-publishing support
         run: npm install --global npm@11.9.0
 
-      - name: Guard branch, package name, and prerelease version
+      - name: Guard branch, package name, and version
         env:
           EXPECTED_VERSION: ${{ inputs.expected_version }}
         run: node scripts/verify-release.mjs
@@ -52,5 +52,5 @@ jobs:
       - name: Pack release artifact
         run: npm pack
 
-      - name: Publish prerelease through npm OIDC
-        run: npm publish josxa-opencode-recall-*.tgz --tag opencode-v2 --access public --provenance
+      - name: Publish through npm OIDC
+        run: npm publish josxa-opencode-recall-*.tgz --tag latest --access public --provenance

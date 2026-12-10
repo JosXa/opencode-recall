@@ -73,22 +73,24 @@ Recall fixes that:
 
 ## Install
 
-Build the `opencode-v2` branch with Node.js and pnpm:
-
-```sh
-git clone --branch opencode-v2 git@github.com:JosXa/opencode-recall.git
-cd opencode-recall
-pnpm install --frozen-lockfile
-pnpm run build
-```
-
-Register the built directory in your V2 config. Replace the example path with the absolute path to your checkout:
+Add the package to your OpenCode V2 config:
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["file:///path/to/opencode-recall/dist"]
+  "plugins": ["@josxa/opencode-recall"]
 }
+```
+
+Recall 2.0 and later runs on OpenCode V2 only. For OpenCode V1, pin `@josxa/opencode-recall@1` and see the [`v1` branch](https://github.com/JosXa/opencode-recall/tree/v1).
+
+To run from source, build a checkout with Node.js and pnpm and register its `dist` directory as `file:///path/to/opencode-recall/dist`:
+
+```sh
+git clone git@github.com:JosXa/opencode-recall.git
+cd opencode-recall
+pnpm install --frozen-lockfile
+pnpm run build
 ```
 
 ## Prompt autocomplete (opt in)
