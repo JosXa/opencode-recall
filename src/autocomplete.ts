@@ -6,6 +6,8 @@ import {
 } from './autocomplete-format.js'
 import {
   Autocomplete,
+  isRpcUnavailable,
+  ProviderGeneration,
   type RefineInput,
   type SuggestInput,
   type SuggestOutput,
@@ -233,30 +235,52 @@ export async function registerAutocomplete(
   }
   // biome-ignore lint/complexity/useLiteralKeys: TypeScript requires bracket access for the host option index signature.
   const configured = context.options['autocompleteModel']
-  const model = typeof configured === 'string' ? configured : 'openai/gpt-6-luna-fast'
-  const slash = model.indexOf('/')
+  const [reference = '', configuredVariant] = (
+    typeof configured === 'string' ? configured : 'openai/gpt-6-luna-fast'
+  ).split('#')
+  const slash = reference.indexOf('/')
   const selected: { providerID: string; id: string; variant?: string } = {
-    providerID: model.slice(0, slash),
-    id: model.slice(slash + 1),
+    providerID: reference.slice(0, slash),
+    id: reference.slice(slash + 1),
   }
   // Transient generation accepts a model variant, whose body enforces JSON decoding.
   const formatting = await context.model.transform((editor) => {
-    delete selected.variant
+    if (configuredVariant) selected.variant = configuredVariant
+    else delete selected.variant
     if (!editor.get(selected.providerID, selected.id)) return
     editor.update(selected.providerID, selected.id, (value) => {
       const providerPackage =
         value.package ?? editor.provider.get(selected.providerID)?.provider.package
       if (providerPackage !== '@opencode/ai/providers/openai') return
+      const base = value.variants.find((variant) => String(variant.id) === configuredVariant)
       value.variants = [
         ...value.variants.filter((variant) => String(variant.id) !== autocompleteVariant),
         {
+          ...base,
           id: Model.VariantID.make(autocompleteVariant),
-          body: { text: { format: autocompleteFormat } },
+          body: { ...base?.body, text: { format: autocompleteFormat } },
         },
       ]
       selected.variant = autocompleteVariant
     })
   })
+  const providerGeneration = context.rpc(ProviderGeneration(selected.providerID))
+  const generate = async (prompt: string, signal: AbortSignal) => {
+    try {
+      const result = (await providerGeneration.text(
+        {
+          model: { id: selected.id, ...(configuredVariant ? { variant: configuredVariant } : {}) },
+          prompt,
+        },
+        { signal },
+      )) as { text: string; error?: string }
+      if (result.error) throw new Error(result.error)
+      return result.text
+    } catch (error) {
+      if (!isRpcUnavailable(error)) throw error
+    }
+    return (await context.generate.text({ model: selected, prompt }, { signal })).text
+  }
   await context.model.list()
   const nextPrompts = new Set<{ sessionID: string; prompt: string }>()
   // Session generation keeps its selected model and context; format only our own request.
@@ -288,15 +312,9 @@ export async function registerAutocomplete(
     const matches =
       cached && promptPrefix(input.text).startsWith(cached.prefix) ? cached.matches : []
     signal.throwIfAborted()
-    const result = await context.generate.text(
-      {
-        model: selected,
-        prompt: suggestionPrompt(input, matches),
-      },
-      { signal },
-    )
+    const text = await generate(suggestionPrompt(input, matches), signal)
     return {
-      ...normalizeSuggestions(result.text, input),
+      ...normalizeSuggestions(text, input),
       ...(matches.length > 0 ? { refined: true } : {}),
       ...(notice ? { notice } : {}),
     }
@@ -312,15 +330,9 @@ export async function registerAutocomplete(
     const matches = await getExamples(input, signal)
     signal.throwIfAborted()
     if (matches.length === 0) return { text: '', ...(notice ? { notice } : {}) }
-    const result = await context.generate.text(
-      {
-        model: selected,
-        prompt: suggestionPrompt(input, matches),
-      },
-      { signal },
-    )
+    const text = await generate(suggestionPrompt(input, matches), signal)
     return {
-      ...normalizeSuggestions(result.text, input),
+      ...normalizeSuggestions(text, input),
       refined: true,
       ...(notice ? { notice } : {}),
     }

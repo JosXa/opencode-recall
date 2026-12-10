@@ -14,7 +14,10 @@ type Handler = (input: SuggestInput, call: Call) => Promise<SuggestOutput>
 type Editor = Parameters<Parameters<Plugin.Context['model']['transform']>[0]>[0]
 type Draft = NonNullable<ReturnType<Editor['get']>>
 type HttpEvent = Extract<Parameters<Parameters<Plugin.Context['session']['hook']>[1]>[0], { request: Request }>
-async function harness(providerPackage = '@opencode/ai/providers/openai') {
+const unavailable = async (): Promise<{ text: string; error?: string }> => {
+  throw { type: 'rpc.unavailable', message: 'No handler' }
+}
+async function harness(providerPackage = '@opencode/ai/providers/openai', options: Record<string, unknown> = {}) {
   vi.mocked(executeNodeWorker).mockResolvedValue(JSON.stringify(examples))
   let handlers: { suggest: Handler; refine: (input: RefineInput, call: Call) => Promise<SuggestOutput>; prepare: () => Promise<unknown> } | undefined
   const model = Model.Info.default(Provider.ID.make('openai'), Model.ID.make('gpt-6-luna-fast')) as Draft
@@ -42,8 +45,17 @@ async function harness(providerPackage = '@opencode/ai/providers/openai') {
     return { text: '{"continuation":"review and commit the changes"}' }
   })
   const dispose = vi.fn()
+  const providerText = vi.fn(unavailable)
+  const rpcIDs: string[] = []
+  const rpc = Object.assign((definition: { id: string }) => {
+    rpcIDs.push(definition.id)
+    return { text: providerText }
+  }, { register: async (_definition: unknown, value: NonNullable<typeof handlers>) => {
+    handlers = value
+    return { dispose }
+  } })
   const context = {
-    options: {}, generate: { text: generate },
+    options, generate: { text: generate },
     model: {
       transform: async (callback: typeof transform) => { transform = callback; return { dispose: formattingDispose } },
       list: async () => { transform(editor); return { data: [model] } },
@@ -51,14 +63,11 @@ async function harness(providerPackage = '@opencode/ai/providers/openai') {
     session: { generate: next, hook: async (name: string, callback: typeof httpHook) => {
       expect(name).toBe('http.request'); httpHook = callback; return { dispose: hookDispose }
     } },
-    rpc: { register: async (_definition: unknown, value: NonNullable<typeof handlers>) => {
-      handlers = value
-      return { dispose }
-    } },
+    rpc,
   } as unknown as Plugin.Context
   const stop = await registerAutocomplete(context, '/fixture')
   if (!handlers) throw new Error('RPC was not registered')
-  return { ...handlers, generate, next, dispose, stop, model, requests, httpHook,
+  return { ...handlers, generate, next, dispose, stop, model, requests, httpHook, providerText, rpcIDs,
     replay: () => transform(editor), formattingDispose, hookDispose }
 }
 const input: SuggestInput = { sessionID: 'ses_current', situation: 'Tests pass', text: 'run ', mode: 'typing' }
@@ -136,6 +145,35 @@ test('other provider protocols retain their configured model selection', async (
   expect(h.model.variants).toHaveLength(1)
   expect(h.generate.mock.calls[0]?.[0]).toEqual(expect.objectContaining({ model: { providerID: 'openai', id: 'gpt-6-luna-fast' } }))
   await h.stop()
+})
+
+test('a configured variant carries into the schema variant', async () => {
+  const h = await harness(undefined, { autocompleteModel: 'openai/gpt-6-luna-fast#low' })
+  try {
+    expect(h.model.variants[1]).toEqual({
+      id: autocompleteVariant, settings: { reasoningEffort: 'low' }, body: { text: { format: autocompleteFormat } },
+    })
+    await h.suggest(input, call())
+    expect(h.providerText).toHaveBeenCalledWith(
+      { model: { id: 'gpt-6-luna-fast', variant: 'low' }, prompt: expect.any(String) }, expect.anything())
+    expect(h.generate.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
+      model: { providerID: 'openai', id: 'gpt-6-luna-fast', variant: autocompleteVariant },
+    }))
+  } finally { await h.stop() }
+})
+
+test('a provider generation RPC replaces stateless generation for its models', async () => {
+  const h = await harness('@opencode/ai/providers/anthropic', { autocompleteModel: 'claude/sonnet-5.5#low' })
+  try {
+    expect(h.rpcIDs).toEqual(['josxa.generate.claude'])
+    h.providerText.mockResolvedValueOnce({ text: '{"continuation":"the tests"}' })
+    expect(await h.suggest(input, call())).toEqual({ text: 'run the tests' })
+    expect(h.providerText).toHaveBeenCalledWith(
+      { model: { id: 'sonnet-5.5', variant: 'low' }, prompt: expect.stringContaining('run ') }, expect.anything())
+    h.providerText.mockResolvedValueOnce({ text: '', error: 'Claude 429: rate limited' })
+    expect(await h.suggest(input, call())).toEqual({ type: 'generation', message: 'Claude 429: rate limited', data: null })
+    expect(h.generate).not.toHaveBeenCalled()
+  } finally { await h.stop() }
 })
 
 test('generation failures reach the client as typed errors with the provider message', async () => {

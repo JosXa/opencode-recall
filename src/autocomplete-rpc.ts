@@ -84,3 +84,31 @@ export const Autocomplete = Rpc.define({
     },
   },
 })
+
+export const ProviderGeneration = (providerID: string) =>
+  Rpc.define({
+    id: `josxa.generate.${providerID}`,
+    events: {},
+    methods: {
+      text: {
+        input: {
+          type: 'object',
+          properties: {
+            model: {
+              type: 'object',
+              properties: { id: { type: 'string' }, variant: { type: 'string' } },
+              required: ['id'],
+            },
+            prompt: { type: 'string' },
+            maxTokens: { type: 'number' },
+          },
+          required: ['model', 'prompt'],
+        },
+        output: {
+          type: 'object',
+          properties: { text: { type: 'string' }, error: { type: 'string' } },
+          required: ['text'],
+        },
+      },
+    },
+  })
