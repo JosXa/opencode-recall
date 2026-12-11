@@ -1,6 +1,7 @@
 import { encodeCursor } from './cursor.js'
 import type { SearchRow } from './db.js'
 import type { SyncResult } from './sidecar.js'
+import { foldSpelling } from './spelling.js'
 
 const SYNC_NOTICE_THRESHOLD_MS = 5_000
 const MAX_RESULTS_PER_SESSION = 2
@@ -303,8 +304,7 @@ export function makeSearchSnippet(text: string): string {
 }
 
 function tokenizeQuery(query: string): string[] {
-  return query
-    .toLowerCase()
+  return foldSpelling(query)
     .split(WHITESPACE_REGEX)
     .map((term) => term.replaceAll(/^[^\p{L}\p{N}_-]+|[^\p{L}\p{N}_-]+$/gu, '').trim())
     .filter((term) => term.length > 1)
@@ -312,7 +312,7 @@ function tokenizeQuery(query: string): string[] {
 }
 
 function normalize(text: string): string {
-  return text.toLowerCase().replaceAll(WHITESPACE_REGEX, ' ').trim()
+  return foldSpelling(text).replaceAll(WHITESPACE_REGEX, ' ').trim()
 }
 
 function matchedTermCount(text: string, terms: readonly string[]): number {

@@ -1,5 +1,6 @@
 import type { IndexSourceRow, SearchOptions, SearchRow, SearchSource } from './db.js'
 import type { SessionPart } from './passages.js'
+import { dropUmlautDigraphs, foldSpelling } from './spelling.js'
 import type { Database } from './sqlite.js'
 
 const FTS_CANDIDATE_LIMIT = 200
@@ -718,6 +719,7 @@ function batches(values: readonly string[]): readonly string[][] {
 // prefixes instead; the session table then matches terms across messages.
 function buildMatchQuery(query: string, all: boolean): string {
   const terms = query
+    .normalize('NFC')
     .toLowerCase()
     .split(TOKEN_SPLIT)
     .map((term) => term.trim())
@@ -726,8 +728,19 @@ function buildMatchQuery(query: string, all: boolean): string {
   if (terms.length === 0) {
     return ''
   }
-  const quoted = terms.map((term) => `"${term.replaceAll('"', '""')}"`)
-  return all ? quoted.map((term) => `${term}*`).join(' AND ') : quoted.join(' OR ')
+  const groups = terms.map((term) => matchSpellings(term, all))
+  return groups.join(all ? ' AND ' : ' OR ')
+}
+
+function matchSpellings(term: string, all: boolean): string {
+  const quote = (spelling: string) => `"${spelling.replaceAll('"', '""')}"`
+  const folded = foldSpelling(term)
+  const undotted = dropUmlautDigraphs(folded)
+  const spellings = [...new Set([term, folded])].map((spelling) =>
+    all ? `${quote(spelling)}*` : quote(spelling),
+  )
+  if (undotted !== folded) spellings.push(quote(undotted))
+  return spellings.length === 1 ? (spellings[0] ?? '') : `(${spellings.join(' OR ')})`
 }
 
 function spread<T>(items: readonly T[], count: number): T[] {

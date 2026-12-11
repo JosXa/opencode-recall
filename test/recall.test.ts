@@ -1310,6 +1310,52 @@ describe('current session exclusion', () => {
     }
   })
 
+  test('lexical search treats German umlauts and their transliterations as one spelling', () => {
+    const path = `/tmp/opencode-recall-lex-umlaut-${crypto.randomUUID()}.db`
+    const index = new RecallSidecarIndex(path)
+    const row = (sessionId: string, title: string, text: string): IndexSourceRow => ({
+      sessionId,
+      sessionTitle: title,
+      directory: '/tmp',
+      messageId: `msg_${sessionId}`,
+      partId: `part_${sessionId}`,
+      role: 'user',
+      timeCreated: 1,
+      sourceUpdated: 1,
+      text,
+      source: 'text',
+    })
+    const rows = [
+      row('ses_transliterated', 'Daniel Mueller · Herdr-Workflow', 'chat with Daniel Mueller'),
+      row('ses_umlaut', 'Größe der Straße', 'Daniel Müller fragt nach der Größe'),
+      row('ses_other_daniel', 'Daniel Reinhard · Hackfest', 'chat with Daniel Reinhard'),
+    ]
+
+    try {
+      index.syncLexicalOnly(
+        () => rows,
+        () => rows.map((item) => item.partId),
+      )
+      const ranked = (query: string, matchAll = false) =>
+        rankSearchRows(query, index.lexicalSearch(query, { limit: 10, matchAll }), 10).map(
+          (item) => item.sessionId,
+        )
+      const found = (query: string, matchAll = false) =>
+        index.lexicalSearch(query, { limit: 10, matchAll }).map((item) => item.sessionId)
+
+      for (const query of ['daniel müller', 'daniel mueller', 'Daniel MÜLLER']) {
+        expect(ranked(query)).toEqual(expect.arrayContaining(['ses_transliterated', 'ses_umlaut']))
+        expect(ranked(query)).not.toContain('ses_other_daniel')
+        expect(found(query, true).sort()).toEqual(['ses_transliterated', 'ses_umlaut'])
+      }
+      expect(ranked('chat with daniel müller')[0]).toBe('ses_transliterated')
+      expect(found('daniel muller')).toContain('ses_umlaut')
+    } finally {
+      index.close()
+      removeSqliteFiles(path)
+    }
+  })
+
   test('sidecar lexical search excludes the current session by default option', async () => {
     const path = `/tmp/opencode-recall-lex-exclude-${crypto.randomUUID()}.db`
     const index = new RecallSidecarIndex(path)
