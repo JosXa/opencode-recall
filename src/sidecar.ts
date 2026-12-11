@@ -21,6 +21,13 @@ import type { SessionPart } from './passages.js'
 import { Database } from './sqlite.js'
 
 const INDEX_SCHEMA_VERSION = '3'
+
+function eventCursorKey(
+  lane: 'lexical' | 'semantic',
+  field: 'rowid' | 'event_id' | 'updated_at',
+): string {
+  return `event_cursor_v${INDEX_SCHEMA_VERSION}_${lane}_${field}`
+}
 const SYNC_OVERLAP_MS = 30 * 60 * 1000
 const SYNC_BATCH_SIZE = 64
 const MAX_INDEX_TEXT_CHARS = 256
@@ -109,11 +116,6 @@ export class RecallSidecarIndex {
       create index if not exists chunk_session_id_idx on chunk(session_id);
     `)
     this.#ensureSourceColumn()
-    if (this.#getMetadata('schema_version') !== INDEX_SCHEMA_VERSION) {
-      this.#db.exec(
-        "delete from metadata where key like 'event_cursor_%' or key in ('last_lexical_synced', 'last_source_updated')",
-      )
-    }
     this.#setMetadata('schema_version', INDEX_SCHEMA_VERSION)
     this.#lexical = new LexicalIndex(this.#db)
   }
@@ -885,23 +887,23 @@ export class RecallSidecarIndex {
   }
 
   #getEventCursor(lane: 'lexical' | 'semantic'): HistoryEventCursor | undefined {
-    const rowId = this.#getNumberMetadata(`event_cursor_${lane}_rowid`)
-    const eventId = this.#getMetadata(`event_cursor_${lane}_event_id`)
+    const rowId = this.#getNumberMetadata(eventCursorKey(lane, 'rowid'))
+    const eventId = this.#getMetadata(eventCursorKey(lane, 'event_id'))
     if (rowId === undefined || eventId === undefined || !Number.isSafeInteger(rowId) || rowId < 0) {
       return undefined
     }
     // Indexes built by the timestamp fallback already hold a projection watermark.
     const updatedAt =
-      this.#getNumberMetadata(`event_cursor_${lane}_updated_at`) ??
+      this.#getNumberMetadata(eventCursorKey(lane, 'updated_at')) ??
       this.#getNumberMetadata(lane === 'semantic' ? 'last_source_updated' : 'last_lexical_synced')
     return updatedAt === undefined ? { rowId, eventId } : { rowId, eventId, updatedAt }
   }
 
   #setEventCursor(lane: 'lexical' | 'semantic', cursor: HistoryEventCursor): void {
-    this.#setMetadata(`event_cursor_${lane}_rowid`, String(cursor.rowId))
-    this.#setMetadata(`event_cursor_${lane}_event_id`, cursor.eventId)
+    this.#setMetadata(eventCursorKey(lane, 'rowid'), String(cursor.rowId))
+    this.#setMetadata(eventCursorKey(lane, 'event_id'), cursor.eventId)
     if (cursor.updatedAt !== undefined) {
-      this.#setMetadata(`event_cursor_${lane}_updated_at`, String(cursor.updatedAt))
+      this.#setMetadata(eventCursorKey(lane, 'updated_at'), String(cursor.updatedAt))
     }
   }
 

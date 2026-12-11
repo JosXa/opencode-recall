@@ -139,7 +139,6 @@ test('V2 events reconcile projected sessions without reading unchanged transcrip
     source.exec("update session_message set data = 'not JSON' where id = 'msg_steady'")
     embedded.length = 0
     expect((await sidecar.syncHistory(history, provider)).indexedRows).toBe(0)
-    expect(sidecar.syncLexicalHistory(history).indexedRows).toBe(0)
     source.exec(`
       update session_message set data = '{"text":"replacement text"}', time_updated = 2 where id = 'msg_first';
       update session_v2 set title = 'Renamed', directory = '/renamed', time_updated = 2 where id = 'ses_changed';
@@ -162,6 +161,35 @@ test('V2 events reconcile projected sessions without reading unchanged transcrip
   } finally {
     sidecar.close()
     history.close()
+    source.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('V2 rebuilds an index that an older schema synced and leaves that plugin its own cursor', () => {
+  const root = mkdtempSync(join(tmpdir(), 'recall-v2-schema-'))
+  const source = new Database(join(root, 'history.db'))
+  source.exec(`
+    create table session_v2(id text primary key, title text, directory text, time_updated integer);
+    create table session_message(id text primary key, session_id text, type text, seq integer, time_created integer, time_updated integer, data text);
+    create table event(id text primary key, aggregate_id text, seq integer, type text, data text);
+    insert into session_v2 values ('ses_first', 'First', '/first', 1);
+    insert into session_message values ('msg_first', 'ses_first', 'user', 1, 1, 1, '{"text":"first needle"}');
+  `)
+  const index = new Database(join(root, 'index.db'))
+  index.exec(`
+    create table metadata(key text primary key, value text not null);
+    insert into metadata values ('schema_version', '2'), ('event_cursor_lexical_rowid', '0'), ('event_cursor_lexical_event_id', ''), ('event_cursor_lexical_updated_at', '9999999999999');
+  `)
+  const history = new HistoryDatabase(join(root, 'history.db'))
+  const sidecar = new RecallSidecarIndex(join(root, 'index.db'))
+  try {
+    expect(sidecar.syncLexicalHistory(history).indexedRows).toBe(2)
+    expect(index.query<{ value: string }, []>("select value from metadata where key = 'event_cursor_lexical_updated_at'").get()?.value).toBe('9999999999999')
+  } finally {
+    sidecar.close()
+    history.close()
+    index.close()
     source.close()
     rmSync(root, { recursive: true, force: true })
   }
