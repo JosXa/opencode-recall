@@ -548,6 +548,8 @@ export class HistoryDatabase {
             and p.session_id in (${placeholders})
             and json_extract(p.data, '$.type') = 'text'
             and json_extract(p.data, '$.text') is not null
+            and json_extract(m.data, '$.role') != 'system'
+            and json_extract(p.data, '$.text') not like '[Synthetic context] Instructions from:%'
           order by s.id, p.id
         `)
         .all(...batch, ...batch, ...batch)

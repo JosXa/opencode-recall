@@ -84,4 +84,25 @@ describe('native V2 history projection', () => {
       expect(writer.query<{ name: string }>("select name from sqlite_master where name='part'").all()).toEqual([])
     } finally { db.close(); writer.close(); rmSync(root, { recursive: true, force: true }) }
   })
+
+  test('indexes chat and injected evidence but skips harness system notes and instruction dumps', () => {
+    const root = mkdtempSync(join(tmpdir(), 'recall-v2-noise-'))
+    const path = join(root, 'history.db')
+    const writer = new Database(path)
+    writer.exec(`
+      create table session_v2(id text primary key, title text, directory text, time_updated integer);
+      create table session_message(id text primary key, session_id text, type text, seq integer, time_created integer, time_updated integer, data text);
+      insert into session_v2 values('ses_chat', 'Daniel Mueller', '/project', 100);
+    `)
+    const insert = (id: string, type: string, seq: number, text: string) => writer.query('insert into session_message values(?,?,?,?,?,?,?)').run(id, 'ses_chat', type, seq, seq, 100, JSON.stringify({ text }))
+    insert('msg_prompt', 'user', 1, 'reply to daniel')
+    insert('msg_presence', 'system', 2, 'The context under "teams-thread-state" changed: chat with Daniel Mueller')
+    insert('msg_thread', 'synthetic', 3, '<teams thread="19:chat">Daniel Mueller: hello</teams>')
+    insert('msg_rules', 'synthetic', 4, 'Instructions from: /home/AGENTS.md chat with everyone')
+    const db = new HistoryDatabase(path)
+    try {
+      expect(db.readTextPartsForIndex(undefined).filter(row => row.source === 'text').map(row => row.messageId).sort()).toEqual(['msg_prompt', 'msg_thread'])
+      expect(normalizeWindow(db.readSession('ses_chat')).messages.map(message => message.id)).toContain('msg_presence')
+    } finally { db.close(); writer.close(); rmSync(root, { recursive: true, force: true }) }
+  })
 })
