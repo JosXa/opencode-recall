@@ -20,7 +20,7 @@ import {
 import type { SessionPart } from './passages.js'
 import { Database } from './sqlite.js'
 
-const INDEX_SCHEMA_VERSION = '2'
+const INDEX_SCHEMA_VERSION = '3'
 const SYNC_OVERLAP_MS = 30 * 60 * 1000
 const SYNC_BATCH_SIZE = 64
 const MAX_INDEX_TEXT_CHARS = 256
@@ -109,6 +109,11 @@ export class RecallSidecarIndex {
       create index if not exists chunk_session_id_idx on chunk(session_id);
     `)
     this.#ensureSourceColumn()
+    if (this.#getMetadata('schema_version') !== INDEX_SCHEMA_VERSION) {
+      this.#db.exec(
+        "delete from metadata where key like 'event_cursor_%' or key in ('last_lexical_synced', 'last_source_updated')",
+      )
+    }
     this.#setMetadata('schema_version', INDEX_SCHEMA_VERSION)
     this.#lexical = new LexicalIndex(this.#db)
   }
