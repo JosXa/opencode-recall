@@ -36,6 +36,7 @@ export class AutocompleteGhost extends Renderable {
   readonly #nextRows: TextBufferView
   #content = ''
   #firstLineOffset = 0
+  #scrolled = false
   #space: { editor: TextareaRenderable; minimum: HeightConstraint; reserved: number } | undefined
 
   constructor(ctx: RenderContext, { fg, ...options }: AutocompleteGhostOptions) {
@@ -62,7 +63,7 @@ export class AutocompleteGhost extends Renderable {
       !editor.isDestroyed &&
       this.visible &&
       editor.width > 0 &&
-      origin(editor).row < editor.height
+      origin(editor).row + Number(this.#content.startsWith('\n')) < editor.height
     )
   }
 
@@ -71,10 +72,25 @@ export class AutocompleteGhost extends Renderable {
     this.#restore()
   }
 
+  #scroll(editor: TextareaRenderable, rows = 0) {
+    if (rows === 0 && !this.#scrolled) return
+    const bottom = editor.editorView.getTotalVirtualLineCount() - editor.height
+    const offset = Math.max(0, rows ? bottom + rows : Math.min(editor.scrollY, bottom))
+    if (offset !== editor.scrollY) {
+      editor.editorView.setViewport(0, offset, editor.width, editor.height, false)
+      editor.requestRender()
+    }
+    this.#scrolled = offset > Math.max(0, bottom)
+  }
+
   #restore() {
     const space = this.#space
     this.#space = undefined
-    if (!space || space.editor.isDestroyed) return
+    if (!space || space.editor.isDestroyed) {
+      this.#scrolled = false
+      return
+    }
+    this.#scroll(space.editor)
     const current = space.editor.getMinHeight()
     if (current.unit !== Yoga.Unit.Point || current.value !== space.reserved) return
     space.editor.minHeight = heightInput(space.minimum)
@@ -83,14 +99,11 @@ export class AutocompleteGhost extends Renderable {
 
   update(editor: TextareaRenderable, suffix: string, caretVisible = false) {
     if (this.#space?.editor !== editor) this.#restore()
-    const minimum = this.#space?.minimum ?? editor.getMinHeight()
-    const maximum = editor.getMaxHeight()
     const start = origin(editor)
     const width = Math.max(1, editor.width)
     // Keep the renderable's layout bounds over the input so the renderer visits
     // it; painting still reads the final editor coordinates after layout.
     this.left = editor.x - (this.parent?.x ?? 0)
-    this.top = editor.y + start.row - (this.parent?.y ?? 0)
     this.width = width
     // Reserve a cell only for a visible dot on this row, never for an idle caret.
     const content = caretVisible && !start.extra && !suffix.startsWith(' ') ? ` ${suffix}` : suffix
@@ -103,27 +116,35 @@ export class AutocompleteGhost extends Renderable {
       for (const view of this.#views) view.setFirstLineOffset(start.column)
     }
     for (const view of this.#views) view.setWrapWidth(width)
+    const lines = this.#reserveHeight(editor, start.extra, suffix.includes('\n'))
+    const row = origin(editor).row
+    this.top = editor.y + row - (this.parent?.y ?? 0)
+    this.visible = true
+    this.height = Math.max(1, Math.min(lines, editor.height - row))
+    this.requestRender()
+  }
+
+  #reserveHeight(editor: TextareaRenderable, extra: number, multiline: boolean) {
+    const minimum = this.#space?.minimum ?? editor.getMinHeight()
+    const maximum = editor.getMaxHeight()
     const maximumHeight = maximum.unit === Yoga.Unit.Point ? maximum.value : editor.ctx.height
-    const available = Math.max(1, maximumHeight - editor.virtualLineCount + 1 - start.extra)
+    const draftRows = editor.editorView.getTotalVirtualLineCount()
+    const available = Math.max(1, maximumHeight - (multiline ? 1 : draftRows) + 1 - extra)
     const lines = Math.min(
       available,
-      this.#firstRow.measureForDimensions(width, available)?.lineCount ?? 1,
+      this.#firstRow.measureForDimensions(editor.width, available)?.lineCount ?? 1,
     )
     // Reserve display rows inside the card, without inserting newlines into the prompt.
     const reserved = Math.min(
       maximumHeight,
-      Math.max(
-        minimum.unit === Yoga.Unit.Point ? minimum.value : 1,
-        editor.virtualLineCount + lines - 1 + start.extra,
-      ),
+      Math.max(minimum.unit === Yoga.Unit.Point ? minimum.value : 1, draftRows + lines - 1 + extra),
     )
     if (this.#space?.reserved !== reserved) {
       this.#space = { editor, minimum, reserved }
       editor.minHeight = reserved
     }
-    this.visible = true
-    this.height = Math.max(1, Math.min(lines, editor.height - start.row))
-    this.requestRender()
+    this.#scroll(editor, multiline && editor.height >= maximumHeight ? lines - 1 + extra : 0)
+    return lines
   }
 
   override destroy() {

@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import { AutocompleteController, type PromptSnapshot } from '../src/autocomplete-controller.js'
+import type { SuggestInput } from '../src/autocomplete-rpc.js'
 import { normalizeSuggestions } from '../src/autocomplete.js'
 
 const snapshot = (text: string, mode: 'typing' | 'next' = 'typing'): PromptSnapshot => ({
@@ -7,6 +8,31 @@ const snapshot = (text: string, mode: 'typing' | 'next' = 'typing'): PromptSnaps
   text, mode, eligible: true,
 })
 afterEach(() => vi.useRealTimers())
+
+test.each([
+  ['For the environment: \n', ['- Dark floor. Keep it matte.', '\n- Soft light', '\n- Fog']],
+  ['For the environment: ', ['\n- Dark floor', '\n- Soft light', '\n- Fog']],
+  ['Lighting:\n1. ', ['Use warm light. Avoid glare.', '\n2. Add shadows', '\n3. Dim the background']],
+  ['Lighting:\n  * Soft light', ['\n  * Shadows', '\n  * Reflections', '\n  * Bloom']],
+] as const)('Right accepts one complete item at a time after %j', async (draft, items) => {
+  vi.useFakeTimers()
+  const continuation = items.join('') + '\n- Extra item'
+  const request = vi.fn(async (input: SuggestInput) => normalizeSuggestions(JSON.stringify({ continuation }), input))
+  const controller = new AutocompleteController(request, () => {})
+  controller.update(snapshot(draft))
+  await vi.advanceTimersByTimeAsync(150)
+  let text: string = draft
+  for (const [index, item] of items.entries()) {
+    expect(controller.preview).toBe(items.slice(index).join(''))
+    expect(controller.sentence).toBe(item)
+    text += controller.sentence
+    controller.accepted(text)
+    controller.update(snapshot(text))
+  }
+  expect(controller.preview).toBe('')
+  expect(request).toHaveBeenCalledTimes(1)
+  controller.dispose()
+})
 
 test('all prepared sentences are visible while each acceptance inserts only one', async () => {
   vi.useFakeTimers()

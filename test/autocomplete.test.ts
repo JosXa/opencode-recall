@@ -127,8 +127,30 @@ test('long sentences prefer a meaningful clause within the display word budget',
   expect(output.continuations).toEqual([' ' + second])
 })
 
-test('oversized or oversegmented responses never expose a silently truncated continuation', () => {
-  for (const continuation of [Array(73).fill('word').join(' '), ' One. Two. Three. Four. Five. Six. Seven. Eight. Nine.']) {
+test('a fresh line can preview a complete first sentence when the rest cannot fit inline', () => {
+  const draft = 'For the environment: \n'
+  const first = 'Start with a grid floor.'
+  for (const rest of ['\nAdd some fog.', ` Then ${'add '.repeat(68)}fog.`]) {
+    expect(normalizeSuggestions(JSON.stringify({ continuation: first + rest }), snapshot(draft)))
+      .toEqual({ text: draft + first })
+  }
+})
+
+test('list completions keep the typed marker and stop at the last whole item within budget', () => {
+  const draft = 'Lighting:\n- '
+  const continuation = `- Soft lighting\r\n- Shadows\r\n- ${'word '.repeat(70)}`
+  expect(normalizeSuggestions(JSON.stringify({ continuation }), snapshot(draft)))
+    .toEqual({ text: draft + 'Soft lighting', continuations: ['\n- Shadows'] })
+  expect(normalizeSuggestions(JSON.stringify({ continuation }), snapshot('', { mode: 'next' })))
+    .toEqual({ text: '' })
+})
+
+test('oversized or oversegmented responses never expose a sentence cut mid-thought', () => {
+  for (const continuation of [
+    `${'word '.repeat(72)}word.`,
+    ' Open https://example.com/?page=2 and check the result.\nThen report it.',
+    ' One. Two. Three. Four. Five. Six. Seven. Eight. Nine.',
+  ]) {
     expect(normalizeSuggestions(JSON.stringify({ continuation }), snapshot())).toEqual({ text: '' })
   }
 })
