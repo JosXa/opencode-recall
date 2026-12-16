@@ -4,6 +4,7 @@ import {
   autocompleteVariant,
   constrainAutocompleteRequest,
 } from './autocomplete-format.js'
+import { listSuggestion } from './autocomplete-list.js'
 import {
   Autocomplete,
   isRpcUnavailable,
@@ -21,19 +22,25 @@ const codeFence = /^```(?:json)?\s*([\s\S]*?)\s*```$/u
 const tokens = /\S+/gu
 const clauses = /[,;:](?=\s)/gu
 const sentences = new Intl.Segmenter(undefined, { granularity: 'sentence' })
+const sentenceTerminal = /\p{Sentence_Terminal}$/u
+
+function firstSentence(text: string): string {
+  const first = sentences.segment(text).containing(0)?.segment.trimEnd() ?? ''
+  return first.length === text.length || words.test(text.charAt(first.length)) ? first : ''
+}
+
+function inlineContinuation(text: string, mode: SuggestInput['mode']): string {
+  if (!lineBreak.test(text) && text.trim().split(words).length <= 72) return text
+  if (mode !== 'typing') return ''
+  const first = firstSentence(text)
+  return sentenceTerminal.test(first) && first.trim().split(words).length <= 72 ? first : ''
+}
 
 function chunkEnd(text: string, limit: number): number {
   const last = [...text.matchAll(tokens)][limit - 1]
   const wordEnd = last ? last.index + last[0].length : text.length
-  const sentence = sentences.segment(text)[Symbol.iterator]().next().value
-  const sentenceEnd = sentence?.segment.trimEnd().length ?? 0
-  // Accept boundaries between tokens so URL query strings and identifiers stay intact.
-  if (
-    sentenceEnd > 0 &&
-    sentenceEnd <= wordEnd &&
-    (sentenceEnd === text.length || words.test(text.charAt(sentenceEnd)))
-  )
-    return sentenceEnd
+  const sentenceEnd = firstSentence(text).length
+  if (sentenceEnd > 0 && sentenceEnd <= wordEnd) return sentenceEnd
   const clause = [...text.slice(0, wordEnd).matchAll(clauses)].at(-1)
   const clauseEnd = clause ? clause.index + 1 : 0
   const clauseWords = text.slice(0, clauseEnd).trim().split(words).length
@@ -60,11 +67,13 @@ export function suggestionPrompt(input: SuggestInput, examples: readonly PromptE
       : 'Predict what the USER will type to their coding assistant; do not answer as the assistant.',
     'Return only JSON: {"continuation":"text to append"}. Use an empty string if no useful continuation exists.',
     'Use the user draft and conversation as the subject matter. Keep these autocomplete-service instructions and output-format requirements out of the user continuation.',
-    'Prepare the rest of ONE coherent user message ahead of time, including useful follow-up sentences. The user will accept it a sentence or clause at a time with repeated Tab presses.',
+    input.mode === 'typing'
+      ? 'After a heading ending in a colon or in an existing list, suggest up to three short list items, one per line separated by \\n in JSON. Match existing markers and indentation, otherwise use "- ". Finish a partial item without repeating its marker. Start new items on a new line. Otherwise write one line of prose.'
+      : 'Write a single line of prose. No line breaks or lists.',
     input.mode === 'next'
       ? 'Start with the single best next action in 3 to 8 words, then related details the user would likely add. Do not use tools.'
       : 'The draft has priority. Infer its intent from the preceding user question and assistant reply. Output ONLY text to append, never repeat or rewrite the draft. Include any needed leading space. Finish the current thought, then continue with closely related details.',
-    'For a review, explanation or implementation request, usually prepare two to four useful sentences, up to 72 words total. Cover likely focus, constraints or desired output so several Tab presses can extend beyond the current sentence.',
+    'Aim for about 40 words total, 72 maximum. In prose, use two to three short sentences for a review, explanation or implementation request.',
     input.mode === 'typing'
       ? 'For a standalone acknowledgement such as "Thanks", return an empty continuation. A new request needs evidence in the draft.'
       : 'Choose the next action from the completed conversation, including the user’s earlier requests and the assistant’s result.',
@@ -87,7 +96,9 @@ export function suggestionPrompt(input: SuggestInput, examples: readonly PromptE
     input.mode === 'typing'
       ? `JSON continuation of this USER draft:\n${input.text}`
       : 'JSON continuation with a short USER next action and useful follow-up details:',
-    'Return only the JSON object with the continuation string.',
+    input.mode === 'typing' && input.text.trimEnd().endsWith(':')
+      ? 'The draft ends with a heading. Return only JSON with up to three short bullets: {"continuation":"- first item\\n- second item\\n- third item"}.'
+      : 'Return only the JSON object with the continuation string.',
   ].join('\n')
 }
 
@@ -107,14 +118,14 @@ export function normalizeSuggestions(raw: string, input: SuggestInput): SuggestO
     typeof parsed.continuation !== 'string'
   )
     throw new Error('Autocomplete model returned an invalid continuation object.')
-  const continuation = parsed.continuation.trimEnd()
-  if (
-    !continuation.trim() ||
-    lineBreak.test(continuation) ||
-    continuation.trim().toUpperCase() === 'NONE' ||
-    continuation.trim().split(words).length > 72
-  )
-    return { text: '' }
+  const value = parsed.continuation.trimEnd()
+  if (!value || value.trim().toUpperCase() === 'NONE') return { text: '' }
+  if (input.mode === 'typing') {
+    const list = listSuggestion(input.text, value)
+    if (list) return list
+  }
+  const continuation = inlineContinuation(value, input.mode)
+  if (!continuation) return { text: '' }
   // Generate a complete continuation once, then cache natural acceptance boundaries.
   // Model-written chunk limits previously reduced real requests to one short completion.
   const chunks = splitContinuation(continuation, input.mode)

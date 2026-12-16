@@ -28,6 +28,7 @@ function fixture(text?: string) {
     width: 61,
     height: 2,
     virtualLineCount: 1,
+    editorView: { getTotalVirtualLineCount: (): number => editor.virtualLineCount },
     screenX: 5,
     screenY: 10,
     x: 5,

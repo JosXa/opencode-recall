@@ -140,17 +140,16 @@ server leaves autocomplete off, or does not load Recall at all, the TUI shows
 nothing and starts no model requests. Restart the server after changing these
 settings.
 
-The preview shows up to three upcoming sentences from the cached continuation.
-**Right** accepts one sentence at a time,
-revealing the next cached sentence as space becomes available.
-Long sentences are accepted together, even if stored as several internal chunks.
-Short replies start one background request before the first acceptance.
+The preview shows up to three sentences. After a heading or in a list, Recall can
+suggest up to three items instead. Press **Right** to accept one sentence or one
+list item, including its line break and marker. Press **Escape** to dismiss the rest.
+Short prose replies start one background request before the first acceptance.
 Longer replies refill as you use the cached chunks.
 Adding, deleting, or replacing trailing spaces preserves the debounce deadline,
 active generation, and cached chunks. Other edits or dismissal cancel the background request.
 Superseded generations close their provider connections, including a slower
 initial call when refinement finishes first.
-**Ctrl+Right** or **Alt+Right** accepts one word. **Escape** dismisses it. **Enter** submits only
+**Ctrl+Right** or **Alt+Right** accepts one word. **Enter** submits only
 the text you have typed or accepted. Suggestions hide while selecting text,
 moving away from the end, using shell mode, or opening snippets and native menus.
 Suggestions wrap inside the prompt card using the available rows. Recall

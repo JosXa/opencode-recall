@@ -1,4 +1,5 @@
 import type { KeyEvent } from '@opentui/core'
+import { inListItem } from './autocomplete-list.js'
 import {
   autocompleteErrorMessage,
   type RefineInput,
@@ -150,7 +151,6 @@ export class AutocompleteController {
       : ''
   }
 
-  /** Preview at most three upcoming sentences while acceptance advances only one. */
   public get preview(): string {
     return this.#continuation(3)
   }
@@ -170,6 +170,7 @@ export class AutocompleteController {
       // Do not split URL query strings or identifiers at punctuation inside a token.
       if (end <= state.text.length || (end !== text.length && !wordBoundary.test(text.charAt(end))))
         continue
+      if (end < text.length && text[end] !== '\n' && inListItem(text, end)) continue
       if (++count === limit) return text.slice(state.text.length, end)
     }
     return text.slice(state.text.length)
@@ -424,6 +425,7 @@ export class AutocompleteController {
       !(state?.eligible && current && this.#compatible(state)) ||
       this.#prefetch ||
       !current.text ||
+      inListItem(current.text) ||
       current.text.length > 4000
     )
       return

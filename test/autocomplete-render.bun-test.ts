@@ -64,6 +64,19 @@ test('paints the first ghost row after the cursor and wraps later rows to the in
   renderer.destroy()
 })
 
+test('a list preview scrolls a full prompt and dismissal restores the draft viewport', async () => {
+  const draft = 'one\ntwo\nthree\nfour\nfive\nsix\nLighting:\n- Shadows'
+  const { renderer, editor, ghost, rows } = await mount(draft)
+  const before = await rows()
+  ghost.update(editor, '\n- Soft light\n- Reflections')
+  expect((await rows()).slice(2, 6)).toEqual(['Lighting:', '- Shadows', '- Soft light', '- Reflections'])
+  expect(editor.plainText).toBe(draft)
+  expect(editor.cursorOffset).toBe(draft.length)
+  ghost.hide()
+  expect(await rows()).toEqual(before)
+  renderer.destroy()
+})
+
 test('paints the generation dot in the caret cell', async () => {
   const { renderer, editor, caret, rows } = await mount('Review')
   caret.update(editor, true)
