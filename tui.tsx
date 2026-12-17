@@ -174,8 +174,8 @@ function mountAutocomplete(context: Plugin.Context) {
         width: 1,
         height: 1,
         visible: false,
-        fg: context.theme.text.muted,
-        primaryFg: mixGhostColor(context.theme.text.muted, context.theme.text.base),
+        fg: mixGhostColor(context.theme.text.muted, context.theme.background.raised.base, 0.32),
+        primaryFg: mixGhostColor(context.theme.text.muted, context.theme.text.base, 0.42),
         zIndex: 50,
       })
       const caret = new AutocompleteCaret(context.renderer, {
