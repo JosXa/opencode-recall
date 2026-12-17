@@ -17,6 +17,7 @@ export interface SearchOptions {
   readonly onlySessionId?: string
   /** Semantic only: filter roles before the candidate limit. */
   readonly role?: 'user' | 'assistant'
+  readonly keywordBoost?: boolean
   /** Lexical only: every term must occur in the session, as a word prefix. */
   readonly matchAll?: boolean
 }

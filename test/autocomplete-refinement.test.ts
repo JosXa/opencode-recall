@@ -180,3 +180,46 @@ test('a refined client cache hit does not generate the same wording again', asyn
   expect(h.request).toHaveBeenCalledOnce()
   h.controller.dispose()
 })
+
+test('streaming updates ghost text live before completion and ignores stale stream IDs', async () => {
+  vi.useFakeTimers()
+  const pending = Promise.withResolvers<SuggestOutput>()
+  const request = vi.fn((_input: SuggestInput, _signal: AbortSignal) => pending.promise)
+  const controller = new AutocompleteController(request, vi.fn(), 150, undefined, { stream: true })
+  controller.update(state('Review '))
+  await vi.advanceTimersByTimeAsync(150)
+  const streamID = request.mock.calls[0]?.[0].streamID
+  expect(streamID).toBeTruthy()
+  controller.stream('wrong_stream', 'Review wrong')
+  expect(controller.suffix).toBe('')
+  controller.stream(streamID!, 'Review the')
+  expect(controller.suffix).toBe('the')
+  expect(controller.generating).toBe(true)
+  controller.stream(streamID!, 'Review the changes')
+  expect(controller.suffix).toBe('the changes')
+  pending.resolve({ ...output('Review the changes for bugs.'), refined: true })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(controller.suffix).toBe('the changes for bugs.')
+  expect(controller.generating).toBe(false)
+  controller.dispose()
+})
+
+test('speculative warmExamples throttles fast typing bursts and avoids keystroke thrashing', () => {
+  let clock = 1000
+  const warmExamples = vi.fn(async () => ({ ready: true }))
+  const controller = new AutocompleteController(
+    vi.fn(async () => ({ text: '' })),
+    vi.fn(),
+    150,
+    undefined,
+    { stream: true, warmExamples, warmThrottleMs: 350, now: () => clock },
+  )
+  const typed = 'can you check why recall is slow'
+  for (let i = 1; i <= typed.length; i++) {
+    clock += 80
+    controller.update(state(typed.slice(0, i)))
+  }
+  expect(warmExamples.mock.calls.length).toBeLessThanOrEqual(4)
+  expect(warmExamples.mock.calls.length).toBeGreaterThanOrEqual(2)
+  controller.dispose()
+})

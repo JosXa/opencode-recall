@@ -1,8 +1,17 @@
 import { Model, type Plugin, Provider } from '@opencode/plugin'
 import { afterEach, expect, test, vi } from 'vitest'
 import { autocompleteFormat, autocompleteVariant } from '../src/autocomplete-format.js'
-import { registerAutocomplete } from '../src/autocomplete.js'
-import type { RefineInput, SuggestInput, SuggestOutput } from '../src/autocomplete-rpc.js'
+import {
+  extractPartialContinuation,
+  normalizePartialSuggestion,
+  registerAutocomplete,
+} from '../src/autocomplete.js'
+import type {
+  RefineInput,
+  SuggestInput,
+  SuggestOutput,
+  WarmExamplesInput,
+} from '../src/autocomplete-rpc.js'
 import { executeNodeWorker } from '../src/node-worker-client.js'
 
 const examples = [{ prompt: '#review then commit' }]
@@ -14,12 +23,21 @@ type Handler = (input: SuggestInput, call: Call) => Promise<SuggestOutput>
 type Editor = Parameters<Parameters<Plugin.Context['model']['transform']>[0]>[0]
 type Draft = NonNullable<ReturnType<Editor['get']>>
 type HttpEvent = Extract<Parameters<Parameters<Plugin.Context['session']['hook']>[1]>[0], { request: Request }>
-const unavailable = async (): Promise<{ text: string; error?: string }> => {
+const unavailable = async (
+  _request?: { readonly streamID?: string },
+): Promise<{ text: string; error?: string }> => {
   throw { type: 'rpc.unavailable', message: 'No handler' }
 }
 async function harness(providerPackage = '@opencode/ai/providers/openai', options: Record<string, unknown> = {}) {
   vi.mocked(executeNodeWorker).mockResolvedValue(JSON.stringify(examples))
-  let handlers: { suggest: Handler; refine: (input: RefineInput, call: Call) => Promise<SuggestOutput>; prepare: () => Promise<unknown> } | undefined
+  let handlers:
+    | {
+        suggest: Handler
+        refine: (input: RefineInput, call: Call) => Promise<SuggestOutput>
+        warmExamples: (input: WarmExamplesInput, call: Call) => Promise<{ ready: boolean }>
+        prepare: () => Promise<unknown>
+      }
+    | undefined
   const model = Model.Info.default(Provider.ID.make('openai'), Model.ID.make('gpt-6-luna-fast')) as Draft
   model.body = { service_tier: 'priority' }
   model.variants = [{ id: Model.VariantID.make('low'), settings: { reasoningEffort: 'low' } }]
@@ -46,13 +64,33 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
   })
   const dispose = vi.fn()
   const providerText = vi.fn(unavailable)
+  const providerDeltaHandlers: Array<(event: { data: { streamID: string; delta: string } }) => void> = []
+  const emittedDeltas: Array<{ streamID: string; text: string }> = []
   const rpcIDs: string[] = []
   const rpc = Object.assign((definition: { id: string }) => {
     rpcIDs.push(definition.id)
-    return { text: providerText }
+    return {
+      text: providerText,
+      events: {
+        on: (_name: string, handler: (event: { data: { streamID: string; delta: string } }) => void) => {
+          providerDeltaHandlers.push(handler)
+          return () => {
+            const index = providerDeltaHandlers.indexOf(handler)
+            if (index >= 0) providerDeltaHandlers.splice(index, 1)
+          }
+        },
+      },
+    }
   }, { register: async (_definition: unknown, value: NonNullable<typeof handlers>) => {
     handlers = value
-    return { dispose }
+    return {
+      dispose,
+      events: {
+        emit: async (_name: string, data: { streamID: string; text: string }) => {
+          emittedDeltas.push(data)
+        },
+      },
+    }
   } })
   const context = {
     options, generate: { text: generate },
@@ -67,30 +105,35 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
   } as unknown as Plugin.Context
   const stop = await registerAutocomplete(context, '/fixture')
   if (!handlers) throw new Error('RPC was not registered')
+  const emitProviderDelta = (streamID: string, delta: string) => {
+    for (const handler of providerDeltaHandlers) handler({ data: { streamID, delta } })
+  }
   return { ...handlers, generate, next, dispose, stop, model, requests, httpHook, providerText, rpcIDs,
-    replay: () => transform(editor), formattingDispose, hookDispose }
+    emitProviderDelta, emittedDeltas, replay: () => transform(editor), formattingDispose, hookDispose }
 }
 const input: SuggestInput = { sessionID: 'ses_current', situation: 'Tests pass', text: 'run ', mode: 'typing' }
 const call = (signal = new AbortController().signal) => ({
   signal, error: (type: string, message: string, data: unknown) => ({ type, message, data }),
 })
 
-test('the first Luna completion finishes while history is still pending', async () => {
+test('suggest retrieves history once and deduplicates concurrent warmExamples lookups', async () => {
   const h = await harness()
   const worker = Promise.withResolvers<string>()
   vi.mocked(executeNodeWorker).mockReturnValue(worker.promise)
   try {
-    const refined = h.refine(input, call())
-    expect(await h.suggest(input, call())).toEqual({ text: 'run the tests' })
-    expect(h.generate).toHaveBeenCalledTimes(1)
-    expect(h.generate.mock.calls[0]?.[0].prompt).not.toContain('#review then commit')
+    const warmed = h.warmExamples({ sessionID: input.sessionID, text: input.text }, call())
+    const suggested = h.suggest(input, call())
+    expect(executeNodeWorker).toHaveBeenCalledTimes(1)
     expect(executeNodeWorker).toHaveBeenCalledWith('/fixture', {
       kind: 'prompt-examples', args: { prefix: 'run' }, context: { sessionID: 'ses_current' },
     }, expect.any(AbortSignal))
     worker.resolve(JSON.stringify(examples))
-    expect(await refined).toEqual({ text: 'run the tests', refined: true })
-    expect(h.generate.mock.calls[1]?.[0]).toEqual(expect.objectContaining({
-      model: { providerID: 'openai', id: 'gpt-6-luna-fast', variant: autocompleteVariant }, prompt: expect.stringContaining('#review then commit'),
+    expect(await warmed).toEqual({ ready: true })
+    expect(await suggested).toEqual({ text: 'run the tests', refined: true })
+    expect(h.generate).toHaveBeenCalledTimes(1)
+    expect(h.generate.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
+      model: { providerID: 'openai', id: 'gpt-6-luna-fast', variant: autocompleteVariant },
+      prompt: expect.stringContaining('#review then commit'),
     }))
   } finally { await h.stop() }
 })
@@ -162,14 +205,29 @@ test('a configured variant carries into the schema variant', async () => {
   } finally { await h.stop() }
 })
 
-test('a provider generation RPC replaces stateless generation for its models', async () => {
+test('a provider generation RPC replaces stateless generation and streams deltas to clients', async () => {
   const h = await harness('@opencode/ai/providers/anthropic', { autocompleteModel: 'claude/sonnet-5.5#low' })
   try {
     expect(h.rpcIDs).toEqual(['josxa.generate.claude'])
-    h.providerText.mockResolvedValueOnce({ text: '{"continuation":"the tests"}' })
-    expect(await h.suggest(input, call())).toEqual({ text: 'run the tests' })
+    h.providerText.mockImplementationOnce(async (request?: { streamID?: string }) => {
+      if (request?.streamID) {
+        h.emitProviderDelta(request.streamID, '{"continuation":"the ')
+        h.emitProviderDelta(request.streamID, 'tests"}')
+      }
+      return { text: '{"continuation":"the tests"}' }
+    })
+    expect(await h.suggest({ ...input, streamID: 'client_1' }, call())).toEqual({
+      text: 'run the tests',
+      refined: true,
+    })
+    expect(h.emittedDeltas).toEqual([
+      { streamID: 'client_1', text: 'run the' },
+      { streamID: 'client_1', text: 'run the tests' },
+    ])
     expect(h.providerText).toHaveBeenCalledWith(
-      { model: { id: 'sonnet-5.5', variant: 'low' }, prompt: expect.stringContaining('run ') }, expect.anything())
+      { model: { id: 'sonnet-5.5', variant: 'low' }, prompt: expect.stringContaining('run '), streamID: expect.any(String) },
+      expect.anything(),
+    )
     h.providerText.mockResolvedValueOnce({ text: '', error: 'Claude 429: rate limited' })
     expect(await h.suggest(input, call())).toEqual({ type: 'generation', message: 'Claude 429: rate limited', data: null })
     expect(h.generate).not.toHaveBeenCalled()
@@ -182,7 +240,7 @@ test('generation failures reach the client as typed errors with the provider mes
     h.generate.mockResolvedValueOnce({ text: ' do you mean the part where the RPC returned an empty suggestion?"}' })
     expect(await h.suggest(input, call())).toEqual({ type: 'generation', message: 'Autocomplete model returned invalid JSON.', data: null })
     h.generate.mockRejectedValueOnce(new Error('Generation credentials are unavailable'))
-    expect(await h.refine(input, call())).toEqual({ type: 'generation', message: 'Generation credentials are unavailable', data: null })
+    expect(await h.refine({ ...input, cachedSuggestion: true }, call())).toEqual({ type: 'generation', message: 'Generation credentials are unavailable', data: null })
     h.next.mockRejectedValueOnce(new Error('subscription_sharing_usage_limit_exceeded'))
     expect(await h.suggest({ ...input, text: '', mode: 'next' }, call())).toEqual({ type: 'generation', message: 'subscription_sharing_usage_limit_exceeded', data: null })
   } finally { await h.stop() }
@@ -192,7 +250,7 @@ test('fenced JSON output still yields a continuation', async () => {
   const h = await harness()
   try {
     h.generate.mockResolvedValueOnce({ text: '```json\n{"continuation":"the tests"}\n```' })
-    expect(await h.suggest(input, call())).toEqual({ text: 'run the tests' })
+    expect(await h.suggest(input, call())).toEqual({ text: 'run the tests', refined: true })
   } finally { await h.stop() }
 })
 
@@ -207,18 +265,33 @@ test('an aborted refinement does not start paid generation after retrieval', asy
   } finally { await h.stop() }
 })
 
-test('empty or failed retrieval keeps the fast completion and skips styled generation', async () => {
+test('empty or failed retrieval still yields a completion with a history notice', async () => {
   const h = await harness()
   try {
     vi.mocked(executeNodeWorker).mockRejectedValueOnce(new Error('history offline'))
     expect(await h.refine(input, call())).toEqual({ text: '', notice: 'Recall history: history offline' })
-    expect(await h.suggest(input, call())).toEqual({ text: 'run the tests', notice: 'Recall history: history offline' })
+    vi.mocked(executeNodeWorker).mockRejectedValueOnce(new Error('history offline'))
+    expect(await h.suggest(input, call())).toEqual({
+      text: 'run the tests',
+      refined: true,
+      notice: 'Recall history: history offline',
+    })
     vi.mocked(executeNodeWorker).mockResolvedValueOnce('[]')
     expect(await h.refine(input, call())).toEqual({ text: '' })
     expect(await h.refine(input, call())).toEqual({ text: '' })
     expect(h.generate).toHaveBeenCalledOnce()
-    expect(executeNodeWorker).toHaveBeenCalledTimes(2)
+    expect(executeNodeWorker).toHaveBeenCalledTimes(3)
   } finally { await h.stop() }
+})
+
+test('extractPartialContinuation decodes streaming JSON safely and ignores NONE prefixes', () => {
+  expect(extractPartialContinuation('{"cont')).toBeUndefined()
+  expect(extractPartialContinuation('{"continuation":"N')).toBeUndefined()
+  expect(extractPartialContinuation('{"continuation":"NO')).toBeUndefined()
+  expect(extractPartialContinuation('{"continuation":"NONE"}')).toBeUndefined()
+  expect(extractPartialContinuation('{"continuation":"the tests\\')).toBe('the tests')
+  expect(extractPartialContinuation('{"continuation":"line1\\nline2\\u0021')).toBe('line1\nline2!')
+  expect(normalizePartialSuggestion(' the tests', input)).toBe('run the tests')
 })
 
 test('superseded drafts cancel retrieval; disposal bounds and cancels remaining workers', async () => {

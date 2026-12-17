@@ -118,11 +118,6 @@ export const RecallPlugin = Plugin.define({
           )
         : undefined
     await refreshModels()
-    // biome-ignore lint/complexity/useLiteralKeys: TypeScript requires bracket access for the host option index signature.
-    const enabled = context.options['autocomplete'] === true
-    const stopAutocomplete = enabled
-      ? await registerAutocomplete(context, WORKER_DIR)
-      : await registerDisabledAutocomplete(context)
     const workers = new SessionWorkerAbortRegistry()
     const workerPool = new PersistentWorkerPool(
       WORKER_DIR,
@@ -132,6 +127,11 @@ export const RecallPlugin = Plugin.define({
       payload: Parameters<PersistentWorkerPool['execute']>[0],
       signal: AbortSignal,
     ) => workerPool.execute(payload, signal)
+    // biome-ignore lint/complexity/useLiteralKeys: TypeScript requires bracket access for the host option index signature.
+    const enabled = context.options['autocomplete'] === true
+    const stopAutocomplete = enabled
+      ? await registerAutocomplete(context, WORKER_DIR, runWorker)
+      : await registerDisabledAutocomplete(context)
     const runs = new RecallRuns(configuredJudge?.maxRunTokens ?? 0)
     const pendingSync = new Set<string>()
     const eventSubscription = new AbortController()

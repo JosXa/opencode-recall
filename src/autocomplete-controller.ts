@@ -5,7 +5,9 @@ import {
   type RefineInput,
   type SuggestInput,
   type SuggestOutput,
+  type WarmExamplesInput,
 } from './autocomplete-rpc.js'
+import { promptPrefix } from './prompt-example.js'
 
 export function acceptKey(
   event: Pick<KeyEvent, 'name' | 'shift' | 'ctrl' | 'meta'>,
@@ -22,7 +24,18 @@ export interface PromptSnapshot extends SuggestInput {
 
 type Request = (input: SuggestInput, signal: AbortSignal) => Promise<SuggestOutput>
 type Refinement = (input: RefineInput, signal: AbortSignal) => Promise<SuggestOutput>
+type WarmExamples = (input: WarmExamplesInput, signal: AbortSignal) => Promise<unknown>
 type CachedOutput = SuggestOutput & { readonly separator: boolean }
+
+export interface AutocompleteControllerOptions {
+  readonly stream?: boolean
+  readonly warmExamples?: WarmExamples
+  readonly warmThrottleMs?: number
+  readonly now?: () => number
+}
+
+const DEFAULT_WARM_THROTTLE_MS = 600
+const WARM_MIN_CHARS = 3
 
 type Candidate = {
   scope: string
@@ -114,8 +127,19 @@ export class AutocompleteController {
   readonly #refine: Refinement | undefined
   readonly #changed: () => void
   readonly #debounce: number
+  readonly #streamEnabled: boolean
+  readonly #warmExamples: WarmExamples | undefined
+  readonly #warmThrottleMs: number
+  readonly #now: () => number
   #snapshot: PromptSnapshot | undefined
   #pending: AbortController | undefined
+  #pendingStreamID: string | undefined
+  #pendingState: PromptSnapshot | undefined
+  #streamSeq = 0
+  #warmController: AbortController | undefined
+  #lastWarmedSession: string | undefined
+  #lastWarmedPrefix: string | undefined
+  #lastWarmedAt = 0
   #refinement: AbortController | undefined
   #timer: ReturnType<typeof setTimeout> | undefined
   #candidate: Candidate | undefined
@@ -124,11 +148,21 @@ export class AutocompleteController {
   #loading = false
   #error: string | undefined
 
-  public constructor(request: Request, changed: () => void, debounce = 150, refine?: Refinement) {
+  public constructor(
+    request: Request,
+    changed: () => void,
+    debounce = 150,
+    refine?: Refinement,
+    options?: AutocompleteControllerOptions,
+  ) {
     this.#request = request
     this.#refine = refine
     this.#changed = changed
     this.#debounce = debounce
+    this.#streamEnabled = options?.stream === true
+    this.#warmExamples = options?.warmExamples
+    this.#warmThrottleMs = options?.warmThrottleMs ?? DEFAULT_WARM_THROTTLE_MS
+    this.#now = options?.now ?? Date.now
   }
 
   public get loading(): boolean {
@@ -180,7 +214,10 @@ export class AutocompleteController {
     const previous = this.#snapshot
     const contextMatches = sameContext(previous, state)
     if (contextMatches && previous?.text === state.text && previous.mode === state.mode) return
-    if (this.#carrySpaces(previous, state)) return
+    if (this.#carrySpaces(previous, state)) {
+      this.#maybeWarm(state)
+      return
+    }
     this.#cancel()
     this.#snapshot = state
     // accepted() updates the snapshot itself; other text changes are manual edits.
@@ -191,6 +228,7 @@ export class AutocompleteController {
       this.#changed()
       return
     }
+    this.#maybeWarm(state)
     if (this.suffix || this.#prefetch?.text === state.text) {
       if (
         this.#candidate &&
@@ -220,6 +258,50 @@ export class AutocompleteController {
     this.#changed()
   }
 
+  public stream(streamID: string, text: string): void {
+    if (
+      !(text && this.#pending) ||
+      this.#pending.signal.aborted ||
+      this.#pendingStreamID !== streamID ||
+      !this.#pendingState ||
+      !this.#snapshot
+    )
+      return
+    const current = this.#snapshot
+    const candidate = rebaseCandidate(
+      makeCandidate(this.#pendingState, { text, refined: true }),
+      this.#pendingState.text,
+      current.text,
+    )
+    if (!candidate.text.startsWith(current.text) || candidate.text.length <= current.text.length)
+      return
+    this.#candidate = { ...candidate, mode: current.mode }
+    this.#changed()
+  }
+
+  #maybeWarm(state: PromptSnapshot): void {
+    if (!this.#warmExamples || state.mode !== 'typing' || !state.eligible || !state.sessionID)
+      return
+    const prefix = promptPrefix(state.text)
+    if (prefix.length < WARM_MIN_CHARS || prefix === this.#lastWarmedPrefix) return
+    const now = this.#now()
+    const newSession = this.#lastWarmedSession !== state.sessionID
+    const firstWordReady =
+      this.#lastWarmedPrefix === undefined || !prefix.startsWith(this.#lastWarmedPrefix)
+    const boundary = state.text.endsWith(' ') && now - this.#lastWarmedAt >= this.#warmThrottleMs
+    if (!(newSession || firstWordReady || boundary)) return
+    this.#warmController?.abort()
+    const controller = new AbortController()
+    this.#warmController = controller
+    this.#lastWarmedSession = state.sessionID
+    this.#lastWarmedPrefix = prefix
+    this.#lastWarmedAt = now
+    void this.#warmExamples(
+      { sessionID: state.sessionID, text: state.text },
+      controller.signal,
+    ).catch(() => undefined)
+  }
+
   #resumeRefinement(state: PromptSnapshot, refined: boolean, textChanged = false): void {
     if (state.mode === 'typing' && this.#refine && (!refined || textChanged))
       this.#schedule(state, true)
@@ -231,10 +313,16 @@ export class AutocompleteController {
         this.#timer = undefined
         if (!cachedSuggestion) {
           const pending = new AbortController()
+          const streamID =
+            this.#streamEnabled && state.mode === 'typing' ? `ac_${++this.#streamSeq}` : undefined
           this.#pending = pending
+          this.#pendingStreamID = streamID
+          this.#pendingState = state
           this.#loading = true
           this.#changed()
-          void this.#request(requestInput(state), pending.signal)
+          const payload =
+            streamID === undefined ? requestInput(state) : { ...requestInput(state), streamID }
+          void this.#request(payload, pending.signal)
             .then((result) => {
               if (pending.signal.aborted || this.#pending !== pending) return
               this.#showResult(state, result)
@@ -245,6 +333,8 @@ export class AutocompleteController {
             .finally(() => {
               if (this.#pending !== pending) return
               this.#pending = undefined
+              this.#pendingStreamID = undefined
+              this.#pendingState = undefined
               this.#loading = false
               this.#changed()
               if (!this.#refinement) this.#prefetchMore()
@@ -306,6 +396,8 @@ export class AutocompleteController {
   public dispose(): void {
     this.#cancel()
     this.#cancelPrefetch()
+    this.#warmController?.abort()
+    this.#warmController = undefined
     this.#snapshot = undefined
   }
 
@@ -375,6 +467,8 @@ export class AutocompleteController {
     this.#timer = undefined
     this.#pending?.abort()
     this.#pending = undefined
+    this.#pendingStreamID = undefined
+    this.#pendingState = undefined
     this.#refinement?.abort()
     this.#refinement = undefined
     this.#loading = false

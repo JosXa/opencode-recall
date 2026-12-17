@@ -137,6 +137,7 @@ export class HistorySources {
         excludeSessionIds: [sessionID],
         before: Date.now() - 30_000,
         role: 'user',
+        keywordBoost: false,
       },
       { semantic: true, lexical: false, sync: false, excludeAutomations: true },
       provider,

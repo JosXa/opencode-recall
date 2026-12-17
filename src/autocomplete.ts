@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { Model, type Plugin } from '@opencode/plugin'
 import {
   autocompleteFormat,
@@ -12,9 +13,11 @@ import {
   type RefineInput,
   type SuggestInput,
   type SuggestOutput,
+  type WarmExamplesInput,
 } from './autocomplete-rpc.js'
 import { executeNodeWorker } from './node-worker-client.js'
 import { type PromptExample, promptPrefix } from './prompt-example.js'
+import type { HistoryWorkerRequest } from './worker-protocol.js'
 
 const words = /\s+/u
 const lineBreak = /[\r\n]/u
@@ -151,6 +154,75 @@ export function normalizeSuggestion(raw: string, input: SuggestInput): string {
   return input.text + (input.text.endsWith(' ') ? suffix.trimStart() : suffix)
 }
 
+const CONTINUATION_KEY = /"continuation"\s*:\s*"/u
+const HEX4 = /^[0-9a-fA-F]{4}$/u
+
+function decodeEscapeAt(raw: string, index: number): readonly [string, number] | undefined {
+  const next = raw[index + 1]
+  if (next === undefined) return undefined
+  if (next !== 'u') return [decodeEscape(next), 2]
+  const hex = raw.slice(index + 2, index + 6)
+  if (hex.length < 4 || !HEX4.test(hex)) return undefined
+  return [String.fromCharCode(Number.parseInt(hex, 16)), 6]
+}
+
+export function extractPartialContinuation(raw: string): string | undefined {
+  const match = CONTINUATION_KEY.exec(raw)
+  if (!match) return undefined
+  let decoded = ''
+  let index = match.index + match[0].length
+  while (index < raw.length) {
+    const ch = raw[index]
+    if (ch === '"') break
+    if (ch !== '\\') {
+      decoded += ch
+      index += 1
+      continue
+    }
+    const step = decodeEscapeAt(raw, index)
+    if (step === undefined) break
+    decoded += step[0]
+    index += step[1]
+  }
+  const trimmed = decoded.trim()
+  if (!trimmed || 'NONE'.startsWith(trimmed.toUpperCase())) return undefined
+  return decoded
+}
+
+function decodeEscape(code: string): string {
+  switch (code) {
+    case 'n':
+      return '\n'
+    case 'r':
+      return '\r'
+    case 't':
+      return '\t'
+    case 'b':
+      return '\b'
+    case 'f':
+      return '\f'
+    default:
+      return code
+  }
+}
+
+export function normalizePartialSuggestion(
+  continuation: string,
+  input: SuggestInput,
+): string | undefined {
+  if (input.mode !== 'typing') return undefined
+  if (lineBreak.test(continuation)) {
+    const list = listSuggestion(input.text, continuation)
+    if (list) return [list.text, ...(list.continuations ?? [])].join('')
+    const first = continuation.split(lineBreak)[0]?.trimEnd() ?? ''
+    if (!first) return undefined
+    return input.text + (input.text.endsWith(' ') ? first.trimStart() : first)
+  }
+  const clipped = continuation.trimEnd()
+  if (!clipped) return undefined
+  return input.text + (input.text.endsWith(' ') ? clipped.trimStart() : clipped)
+}
+
 export async function registerDisabledAutocomplete(
   context: Plugin.Context,
 ): Promise<() => Promise<void>> {
@@ -159,22 +231,34 @@ export async function registerDisabledAutocomplete(
   }
   const registration = await context.rpc.register(Autocomplete, {
     prepare: async () => ({ enabled: false }),
+    warmExamples: async () => ({ ready: false }),
     suggest: disabled,
     refine: disabled,
   })
   return () => registration.dispose()
 }
 
+export type AutocompleteWorker = (
+  request: HistoryWorkerRequest,
+  signal: AbortSignal,
+) => Promise<string>
+
 export async function registerAutocomplete(
   context: Plugin.Context,
   workerDir: string,
+  runWorker?: AutocompleteWorker,
 ): Promise<() => Promise<void>> {
   const lifetime = new AbortController()
   const examples = new Map<string, { prefix: string; matches: PromptExample[] }>()
   const jobs = new Map<AbortController, Promise<PromptExample[]>>()
+  const inFlight = new Map<string, Promise<PromptExample[]>>()
   let revision = 0
   let warming: Promise<string> | undefined
   let notice: string | undefined
+  const invokeWorker: AutocompleteWorker = (request, signal) =>
+    runWorker === undefined
+      ? executeNodeWorker(workerDir, request, signal)
+      : runWorker(request, signal)
   const prepare = () => {
     warming ??= executeNodeWorker(
       workerDir,
@@ -202,11 +286,21 @@ export async function registerAutocomplete(
       })
     return warming
   }
-  const getExamples = (input: SuggestInput, requestSignal: AbortSignal) => {
+  const getExamples = (
+    input: { readonly sessionID: string; readonly text: string },
+    requestSignal: AbortSignal,
+    allowPrefixReuse = false,
+  ) => {
     const prefix = promptPrefix(input.text)
     if (!prefix) return Promise.resolve([])
     const cached = examples.get(input.sessionID)
     if (cached?.prefix === prefix) return Promise.resolve(cached.matches)
+    const flightKey = `${input.sessionID}\0${prefix}`
+    const pending = inFlight.get(flightKey)
+    if (pending !== undefined) return pending
+    if (allowPrefixReuse && cached && prefix.startsWith(cached.prefix)) {
+      return Promise.resolve(cached.matches)
+    }
     const controller = new AbortController()
     const signal = AbortSignal.any([lifetime.signal, requestSignal, controller.signal])
     const first = jobs.keys().next().value
@@ -215,8 +309,7 @@ export async function registerAutocomplete(
       jobs.delete(first)
     }
     const observed = revision
-    const promise = executeNodeWorker(
-      workerDir,
+    const promise = invokeWorker(
       {
         kind: 'prompt-examples',
         args: { prefix },
@@ -240,8 +333,10 @@ export async function registerAutocomplete(
       })
       .finally(() => {
         jobs.delete(controller)
+        if (inFlight.get(flightKey) === promise) inFlight.delete(flightKey)
       })
     jobs.set(controller, promise)
+    inFlight.set(flightKey, promise)
     return promise
   }
   // biome-ignore lint/complexity/useLiteralKeys: TypeScript requires bracket access for the host option index signature.
@@ -254,7 +349,6 @@ export async function registerAutocomplete(
     providerID: reference.slice(0, slash),
     id: reference.slice(slash + 1),
   }
-  // Transient generation accepts a model variant, whose body enforces JSON decoding.
   const formatting = await context.model.transform((editor) => {
     if (configuredVariant) selected.variant = configuredVariant
     else delete selected.variant
@@ -276,25 +370,69 @@ export async function registerAutocomplete(
     })
   })
   const providerGeneration = context.rpc(ProviderGeneration(selected.providerID))
-  const generate = async (prompt: string, signal: AbortSignal) => {
+  const streams = new Map<
+    string,
+    { raw: string; input: SuggestInput; clientStreamID: string; lastEmitted: string }
+  >()
+  let emitDelta: (streamID: string, text: string) => void = () => undefined
+  const stopProviderEvents = providerGeneration.events?.on('delta', (event) => {
+    const data = event.data as { readonly streamID?: string; readonly delta?: string }
+    if (typeof data.streamID !== 'string' || typeof data.delta !== 'string') return
+    const stream = streams.get(data.streamID)
+    if (!stream) return
+    stream.raw += data.delta
+    const partial = extractPartialContinuation(stream.raw)
+    if (partial === undefined) return
+    const normalized = normalizePartialSuggestion(partial, stream.input)
+    if (normalized === undefined || normalized === stream.lastEmitted) return
+    stream.lastEmitted = normalized
+    emitDelta(stream.clientStreamID, normalized)
+  })
+  const callProvider = async (
+    prompt: string,
+    signal: AbortSignal,
+    providerStreamID: string | undefined,
+  ): Promise<string | undefined> => {
     try {
       const result = (await providerGeneration.text(
         {
           model: { id: selected.id, ...(configuredVariant ? { variant: configuredVariant } : {}) },
           prompt,
+          ...(providerStreamID ? { streamID: providerStreamID } : {}),
         },
         { signal },
       )) as { text: string; error?: string }
       if (result.error) throw new Error(result.error)
       return result.text
     } catch (error) {
-      if (!isRpcUnavailable(error)) throw error
+      if (isRpcUnavailable(error)) return undefined
+      throw error
+    }
+  }
+  const generate = async (
+    prompt: string,
+    signal: AbortSignal,
+    stream?: { readonly input: SuggestInput; readonly clientStreamID: string },
+  ) => {
+    const providerStreamID = stream ? randomUUID() : undefined
+    if (providerStreamID && stream) {
+      streams.set(providerStreamID, {
+        raw: '',
+        input: stream.input,
+        clientStreamID: stream.clientStreamID,
+        lastEmitted: '',
+      })
+    }
+    try {
+      const text = await callProvider(prompt, signal, providerStreamID)
+      if (text !== undefined) return text
+    } finally {
+      if (providerStreamID) streams.delete(providerStreamID)
     }
     return (await context.generate.text({ model: selected, prompt }, { signal })).text
   }
   await context.model.list()
   const nextPrompts = new Set<{ sessionID: string; prompt: string }>()
-  // Session generation keeps its selected model and context; format only our own request.
   const sessionFormatting = await context.session.hook('http.request', async (event) => {
     if (event.kind !== 'generate') return
     event.request = await constrainAutocompleteRequest(
@@ -318,21 +456,18 @@ export async function registerAutocomplete(
         .finally(() => nextPrompts.delete(pending))
       return { ...normalizeSuggestions(result.text, input), ...(notice ? { notice } : {}) }
     }
-    // The first completion never waits for retrieval; reuse style only when ready.
-    const cached = examples.get(input.sessionID)
-    const matches =
-      cached && promptPrefix(input.text).startsWith(cached.prefix) ? cached.matches : []
+    const matches = await getExamples(input, signal, true)
     signal.throwIfAborted()
-    const text = await generate(suggestionPrompt(input, matches), signal)
+    const stream = input.streamID ? { input, clientStreamID: input.streamID } : undefined
+    const text = await generate(suggestionPrompt(input, matches), signal, stream)
     return {
       ...normalizeSuggestions(text, input),
-      ...(matches.length > 0 ? { refined: true } : {}),
+      refined: true,
       ...(notice ? { notice } : {}),
     }
   }
   const refine = async (input: RefineInput, signal: AbortSignal): Promise<SuggestOutput> => {
     if (input.mode !== 'typing' || !promptPrefix(input.text)) return { text: '' }
-    // A cache hit already informed the fast call, so don't generate twice.
     if (
       !input.cachedSuggestion &&
       examples.get(input.sessionID)?.prefix === promptPrefix(input.text)
@@ -341,7 +476,8 @@ export async function registerAutocomplete(
     const matches = await getExamples(input, signal)
     signal.throwIfAborted()
     if (matches.length === 0) return { text: '', ...(notice ? { notice } : {}) }
-    const text = await generate(suggestionPrompt(input, matches), signal)
+    const stream = input.streamID ? { input, clientStreamID: input.streamID } : undefined
+    const text = await generate(suggestionPrompt(input, matches), signal, stream)
     return {
       ...normalizeSuggestions(text, input),
       refined: true,
@@ -352,6 +488,11 @@ export async function registerAutocomplete(
     prepare: async () => {
       void prepare()
       return { enabled: true }
+    },
+    warmExamples: async (value, call) => {
+      const args = value as WarmExamplesInput
+      const matches = await getExamples(args, call.signal)
+      return { ready: matches.length > 0 }
     },
     suggest: (value, call) => {
       const signal = AbortSignal.any([lifetime.signal, call.signal])
@@ -366,8 +507,13 @@ export async function registerAutocomplete(
       )
     },
   })
+  emitDelta = (streamID, text) => {
+    void registration.events?.emit('delta', { streamID, text }).catch(() => undefined)
+  }
   return async () => {
     lifetime.abort()
+    stopProviderEvents?.()
+    streams.clear()
     await registration.dispose()
     await sessionFormatting.dispose()
     await formatting.dispose()

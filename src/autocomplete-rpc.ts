@@ -21,6 +21,7 @@ export interface SuggestInput {
   readonly previousUser?: string
   readonly text: string
   readonly mode: 'typing' | 'next'
+  readonly streamID?: string
 }
 
 export interface SuggestOutput {
@@ -35,6 +36,11 @@ export interface RefineInput extends SuggestInput {
   readonly cachedSuggestion?: boolean
 }
 
+export interface WarmExamplesInput {
+  readonly sessionID: string
+  readonly text: string
+}
+
 const input = {
   type: 'object',
   additionalProperties: false,
@@ -44,6 +50,7 @@ const input = {
     previousUser: { type: 'string', maxLength: 1000 },
     text: { type: 'string', maxLength: 4000 },
     mode: { type: 'string', enum: ['typing', 'next'] },
+    streamID: { type: 'string' },
   },
   required: ['sessionID', 'situation', 'text', 'mode'],
 } as const
@@ -62,7 +69,19 @@ const errors = { generation: { type: 'null' } } as const
 
 export const Autocomplete = Rpc.define({
   id: 'josxa.recall.autocomplete',
-  events: {},
+  events: {
+    delta: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          streamID: { type: 'string' },
+          text: { type: 'string' },
+        },
+        required: ['streamID', 'text'],
+      },
+    },
+  },
   methods: {
     prepare: {
       input: { type: 'object', additionalProperties: false },
@@ -71,6 +90,23 @@ export const Autocomplete = Rpc.define({
         additionalProperties: false,
         properties: { enabled: { type: 'boolean' } },
         required: ['enabled'],
+      },
+    },
+    warmExamples: {
+      input: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          sessionID: { type: 'string' },
+          text: { type: 'string', maxLength: 4000 },
+        },
+        required: ['sessionID', 'text'],
+      },
+      output: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { ready: { type: 'boolean' } },
+        required: ['ready'],
       },
     },
     suggest: { input, output, errors },
@@ -88,7 +124,19 @@ export const Autocomplete = Rpc.define({
 export const ProviderGeneration = (providerID: string) =>
   Rpc.define({
     id: `josxa.generate.${providerID}`,
-    events: {},
+    events: {
+      delta: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            streamID: { type: 'string' },
+            delta: { type: 'string' },
+          },
+          required: ['streamID', 'delta'],
+        },
+      },
+    },
     methods: {
       text: {
         input: {
@@ -101,6 +149,7 @@ export const ProviderGeneration = (providerID: string) =>
             },
             prompt: { type: 'string' },
             maxTokens: { type: 'number' },
+            streamID: { type: 'string' },
           },
           required: ['model', 'prompt'],
         },
