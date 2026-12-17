@@ -264,4 +264,23 @@ describe('federated history', () => {
       expect(resolveSources()).toHaveLength(1)
     } finally { f.cleanup() }
   })
+
+  test('routes a mis-prefixed session cursor to the source that actually holds it', async () => {
+    const f = fixture()
+    f.legacy.exec(`
+      insert into session values ('ses_onlyv1', 'Legacy only', '/legacy', 120);
+      insert into message values ('msg_onlyv1', 'ses_onlyv1', '{"role":"user"}', 120, 120);
+      insert into part values ('msg_onlyv1:00000000', 'msg_onlyv1', 'ses_onlyv1', '{"type":"text","text":"legacy exclusive"}', 120);
+    `)
+    const recall = new DirectOpenCodeRecall({ sources: f.sources, embeddingProvider: f.provider })
+    try {
+      const window = recall.read('v2::ses_onlyv1')
+      expect(window.sourceId).toBe('v1')
+      expect(window.sessionId).toBe('ses_onlyv1')
+      expect(window.messages[0]?.parts[0]).toMatchObject({ type: 'text', text: 'legacy exclusive' })
+    } finally {
+      recall.close()
+      f.cleanup()
+    }
+  })
 })

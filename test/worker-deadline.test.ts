@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
-import { executeNodeWorker } from '../src/node-worker-client.js'
+import { executeNodeWorker, PersistentWorkerPool } from '../src/node-worker-client.js'
 
 test.skipIf(process.platform === 'win32')(
   'a deadline stops the worker and its launcher descendants, even when SIGTERM is ignored',
@@ -39,3 +39,36 @@ function running(pid: number): boolean {
     return false
   }
 }
+
+test('PersistentWorkerPool reuses a persistent worker across sequential requests and disposes cleanly', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'recall-pool-'))
+  writeFileSync(
+    join(dir, 'node-worker.js'),
+    `const readline = require('node:readline');
+     let calls = 0;
+     const rl = readline.createInterface({ input: process.stdin });
+     rl.on('line', (line) => {
+       calls += 1;
+       process.stdout.write(JSON.stringify({ ok: true, data: String(process.pid) + ':' + String(calls) }) + '\\n');
+     });`,
+  )
+  const pool = new PersistentWorkerPool(dir, 1)
+  try {
+    const first = await pool.execute(
+      { kind: 'read', args: { cursor: 'ses_a' } },
+      new AbortController().signal,
+    )
+    const second = await pool.execute(
+      { kind: 'read', args: { cursor: 'ses_b' } },
+      new AbortController().signal,
+    )
+    const [pid1, count1] = first.split(':')
+    const [pid2, count2] = second.split(':')
+    expect(pid1).toBe(pid2)
+    expect(count1).toBe('1')
+    expect(count2).toBe('2')
+  } finally {
+    pool.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

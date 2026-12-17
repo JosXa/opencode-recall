@@ -22,6 +22,8 @@ export interface SessionDigest {
   readonly updated: string
   readonly messages: number
   readonly firstPrompt: string
+  readonly lastAnswer?: string | undefined
+  readonly anchorCursor?: string | undefined
   readonly passages: readonly SessionPassage[]
 }
 
@@ -80,7 +82,12 @@ export function queryTerms(query: string): string[] {
 export function selectPassages(
   parts: readonly SessionPart[],
   selection: PassageSelection,
-): { readonly part: SessionPart; readonly text: string; readonly hit: boolean }[] {
+): {
+  readonly part: SessionPart
+  readonly text: string
+  readonly hit: boolean
+  readonly score: number
+}[] {
   const termSets = selection.queries.map(queryTerms).filter((terms) => terms.length > 0)
   const allTerms = [...new Set(termSets.flat())]
   const hits = new Set(selection.hitPartIds)
@@ -101,7 +108,12 @@ export function selectPassages(
     .sort((a, b) => b.score - a.score || a.part.timeCreated - b.part.timeCreated)
     .slice(0, selection.limit)
     .sort((a, b) => a.part.timeCreated - b.part.timeCreated)
-    .map(({ part, hit }) => ({ part, hit, text: excerpt(part.text, allTerms, selection.chars) }))
+    .map(({ part, hit, score }) => ({
+      part,
+      hit,
+      score,
+      text: excerpt(part.text, allTerms, selection.chars),
+    }))
 }
 
 export function digestSession(
@@ -111,13 +123,26 @@ export function digestSession(
   selection: PassageSelection,
 ): SessionDigest {
   const times = parts.map((part) => part.timeCreated)
+  const selected = selectPassages(parts, selection)
+  const best = [...selected].sort((left, right) => right.score - left.score)[0]
+  const anchorCursor =
+    best === undefined
+      ? undefined
+      : encodeCursor({
+          version: 1,
+          ...(sourceId === undefined ? {} : { sourceId }),
+          messageId: best.part.messageId,
+        })
+  const last = lastAnswer(parts, selected, selection.chars)
   return {
     cursor,
     started: isoTime(Math.min(...times)),
     updated: isoTime(Math.max(...times)),
     messages: new Set(parts.map((part) => part.messageId)).size,
     firstPrompt: firstPrompt(parts),
-    passages: selectPassages(parts, selection).map(({ part, text, hit }) => ({
+    ...(last === undefined ? {} : { lastAnswer: last }),
+    ...(anchorCursor === undefined ? {} : { anchorCursor }),
+    passages: selected.map(({ part, text, hit }) => ({
       cursor: encodeCursor({
         version: 1,
         ...(sourceId === undefined ? {} : { sourceId }),
@@ -129,6 +154,17 @@ export function digestSession(
       hit,
     })),
   }
+}
+
+function lastAnswer(
+  parts: readonly SessionPart[],
+  selected: readonly { readonly part: SessionPart }[],
+  chars: number,
+): string | undefined {
+  const answer = parts.findLast((part) => part.role === 'assistant' && part.text.trim().length > 0)
+  if (answer === undefined) return undefined
+  if (selected.some((item) => item.part.partId === answer.partId)) return undefined
+  return excerpt(answer.text, [], chars)
 }
 
 function isoTime(time: number): string {

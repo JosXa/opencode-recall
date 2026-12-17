@@ -23,6 +23,10 @@ export interface HistoryWorkerScope {
   readonly currentSession?: CurrentSessionScope | undefined
   readonly directory?: string | undefined
   readonly signal: AbortSignal
+  readonly runWorker?: (
+    request: Parameters<typeof executeNodeWorker>[1],
+    signal: AbortSignal,
+  ) => Promise<string>
 }
 
 export function historyWorkers(
@@ -30,7 +34,9 @@ export function historyWorkers(
   scope: HistoryWorkerScope,
 ): HistoryWorkerDependencies {
   const worker = (payload: Parameters<typeof executeNodeWorker>[1]) =>
-    executeNodeWorker(scope.workerDir, payload, scope.signal)
+    scope.runWorker === undefined
+      ? executeNodeWorker(scope.workerDir, payload, scope.signal)
+      : scope.runWorker(payload, scope.signal)
   const context = scope.context
   return {
     search: async (queries, window) => {

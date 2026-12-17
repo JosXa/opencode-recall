@@ -28,77 +28,156 @@ import type {
   SessionScopeContext,
 } from './worker-protocol.js'
 
-export async function executeWorkerRequest(request: HistoryWorkerRequest): Promise<string> {
-  if (request.kind === 'prompt-examples') {
-    const history = new HistorySources(request.args)
+export interface PersistentWorkerCache {
+  readonly sources: Map<string, HistorySources>
+  provider?: OllamaEmbeddingProvider | undefined
+}
+
+export function createWorkerCache(): PersistentWorkerCache {
+  return { sources: new Map() }
+}
+
+export function closeWorkerCache(cache: PersistentWorkerCache): void {
+  for (const history of cache.sources.values()) history.close()
+  cache.sources.clear()
+  cache.provider = undefined
+}
+
+function sourceCacheKey(args: SourceOptions): string {
+  return JSON.stringify({
+    historyDbPath: args.historyDbPath,
+    sidecarDbPath: args.sidecarDbPath,
+    sources: args.sources,
+  })
+}
+
+function acquireHistory(
+  args: SourceOptions,
+  cache: PersistentWorkerCache | undefined,
+): { readonly history: HistorySources; readonly release: () => void } {
+  if (cache === undefined) {
+    const history = new HistorySources(args)
+    return { history, release: () => history.close() }
+  }
+  const key = sourceCacheKey(args)
+  const existing = cache.sources.get(key)
+  if (existing !== undefined) return { history: existing, release: () => undefined }
+  const history = new HistorySources(args)
+  cache.sources.set(key, history)
+  return { history, release: () => undefined }
+}
+
+function acquireProvider(cache: PersistentWorkerCache | undefined): {
+  readonly provider: OllamaEmbeddingProvider
+  readonly release: () => void
+} {
+  if (cache === undefined) {
     const provider = new OllamaEmbeddingProvider()
-    try {
-      if (request.args.sync) await history.sync(provider)
-      return JSON.stringify(
-        await history.promptExamples(
-          request.args.prefix,
-          currentSessionCursor(request.context.sessionID, request.args),
-          provider,
-        ),
+    return { provider, release: () => provider.close() }
+  }
+  cache.provider ??= new OllamaEmbeddingProvider()
+  return { provider: cache.provider, release: () => undefined }
+}
+
+export async function executeWorkerRequest(
+  request: HistoryWorkerRequest,
+  cache?: PersistentWorkerCache,
+): Promise<string> {
+  switch (request.kind) {
+    case 'prompt-examples':
+      return executePromptExamples(request, cache)
+    case 'search':
+      return executeHistorySearch(request, cache)
+    case 'session-index':
+      return executeSessionIndex(request, cache)
+    case 'session-save':
+      return executeSessionSave(request, cache)
+    case 'session-digest':
+      return executeSessionDigest(request, cache)
+    case 'scan-sessions':
+      return executeSessionScan(request, cache)
+    case 'sync-lexical':
+      return withHistory(request.args, cache, (history) => JSON.stringify(history.syncLexical()))
+    case 'warm':
+      return executeWarm(request, cache)
+    case 'warm-chunks':
+      return withHistory(request.args, cache, (history) => {
+        history.warmChunkPages()
+        return 'ok'
+      })
+    case 'focus-transcripts':
+      return withHistory(request.args, cache, (history) =>
+        JSON.stringify(readFocusTranscripts(history, request.args.cursors, request.args)),
       )
-    } finally {
-      history.close()
-      provider.close()
+    case 'read-window':
+      return JSON.stringify(executeHistoryReadWindow(request, cache))
+    case 'read':
+      return new ChatmlRenderer().render(executeHistoryReadWindow(request, cache))
+    default: {
+      const exhaustive: never = request
+      throw new Error(`Unsupported worker request: ${String(exhaustive)}`)
     }
   }
-  if (request.kind === 'search') {
-    return executeHistorySearch(request)
+}
+
+function withHistory<T>(
+  args: SourceOptions,
+  cache: PersistentWorkerCache | undefined,
+  run: (history: HistorySources) => T,
+): T {
+  const { history, release } = acquireHistory(args, cache)
+  try {
+    return run(history)
+  } finally {
+    release()
   }
+}
 
-  if (request.kind === 'session-index') {
-    return executeSessionIndex(request)
+async function executePromptExamples(
+  request: Extract<HistoryWorkerRequest, { readonly kind: 'prompt-examples' }>,
+  cache?: PersistentWorkerCache,
+): Promise<string> {
+  const { history, release: releaseHistory } = acquireHistory(request.args, cache)
+  const { provider, release: releaseProvider } = acquireProvider(cache)
+  try {
+    if (request.args.sync) await history.sync(provider)
+    return JSON.stringify(
+      await history.promptExamples(
+        request.args.prefix,
+        currentSessionCursor(request.context.sessionID, request.args),
+        provider,
+      ),
+    )
+  } finally {
+    releaseHistory()
+    releaseProvider()
   }
-
-  if (request.kind === 'session-save') {
-    return executeSessionSave(request)
-  }
-
-  if (request.kind === 'session-digest') {
-    return executeSessionDigest(request)
-  }
-
-  if (request.kind === 'scan-sessions') {
-    return executeSessionScan(request)
-  }
-
-  if (request.kind === 'sync-lexical') {
-    const history = new HistorySources(request.args)
-    try {
-      return JSON.stringify(history.syncLexical())
-    } finally {
-      history.close()
-    }
-  }
-
-  if (request.kind === 'focus-transcripts') {
-    const history = new HistorySources(request.args)
-    try {
-      return JSON.stringify(readFocusTranscripts(history, request.args.cursors, request.args))
-    } finally {
-      history.close()
-    }
-  }
-
-  const window = executeHistoryReadWindow(request)
-
-  if (request.kind === 'read-window') {
-    return JSON.stringify(window)
-  }
-
-  return new ChatmlRenderer().render(window)
 }
 
 const DIGEST_PART_CHARS = 20_000
 
+async function executeWarm(
+  request: Extract<HistoryWorkerRequest, { readonly kind: 'warm' }>,
+  cache?: PersistentWorkerCache,
+): Promise<string> {
+  const { history, release: releaseHistory } = acquireHistory(request.args, cache)
+  const { provider, release: releaseProvider } = acquireProvider(cache)
+  try {
+    const sync = history.syncLexical()
+    history.warmMainSessions()
+    await provider.embed(['warmup']).catch(() => undefined)
+    return JSON.stringify(sync)
+  } finally {
+    releaseHistory()
+    releaseProvider()
+  }
+}
+
 function executeSessionDigest(
   request: Extract<HistoryWorkerRequest, { readonly kind: 'session-digest' }>,
+  cache?: PersistentWorkerCache,
 ): string {
-  const history = new HistorySources(request.args)
+  const { history, release } = acquireHistory(request.args, cache)
   try {
     return JSON.stringify(
       request.args.sessions.flatMap((session) => {
@@ -116,15 +195,16 @@ function executeSessionDigest(
       }),
     )
   } finally {
-    history.close()
+    release()
   }
 }
 
 function executeSessionScan(
   request: Extract<HistoryWorkerRequest, { readonly kind: 'scan-sessions' }>,
+  cache?: PersistentWorkerCache,
 ): string {
   const { args } = request
-  const history = new HistorySources(args)
+  const { history, release } = acquireHistory(args, cache)
   try {
     const scope = sessionScope(args, request.context)
     const window = resolveWindow(history, args, scope.before)
@@ -145,7 +225,7 @@ function executeSessionScan(
       ...window,
     })
   } finally {
-    history.close()
+    release()
   }
 }
 
@@ -180,6 +260,7 @@ function resolveWindow(
 
 async function executeSessionSave(
   request: Extract<HistoryWorkerRequest, { readonly kind: 'session-save' }>,
+  cache?: PersistentWorkerCache,
 ): Promise<string> {
   const cursorValue = request.args.cursor
 
@@ -195,7 +276,7 @@ async function executeSessionSave(
 
   const destination = resolveWorkspacePath(request.context.directory, request.args.path)
   const format = parseSessionSaveFormat(request.args.format)
-  const db = new HistorySources(request.args)
+  const { history: db, release } = acquireHistory(request.args, cache)
 
   try {
     const window = db.readSession(cursorValue)
@@ -209,12 +290,13 @@ async function executeSessionSave(
       messages: window.messages.length,
     })
   } finally {
-    db.close()
+    release()
   }
 }
 
 function executeSessionIndex(
   request: Extract<HistoryWorkerRequest, { readonly kind: 'session-index' }>,
+  cache?: PersistentWorkerCache,
 ): string {
   const scope = sessionScope(request.args, request.context)
   const options = {
@@ -226,17 +308,18 @@ function executeSessionIndex(
     ...optionalDateFilter('after', request.args.after),
     ...(scope.before === undefined ? {} : { before: scope.before }),
   }
-  const db = new HistorySources(request.args)
+  const { history: db, release } = acquireHistory(request.args, cache)
 
   try {
     return formatSessionIndexResponse(request, db.sessionIndex(options))
   } finally {
-    db.close()
+    release()
   }
 }
 
 async function executeHistorySearch(
   request: Extract<HistoryWorkerRequest, { readonly kind: 'search' }>,
+  cache?: PersistentWorkerCache,
 ): Promise<string> {
   const query = request.args.q ?? ''
   const semanticEnabled = request.args.semantic !== false
@@ -244,7 +327,8 @@ async function executeHistorySearch(
   const shouldSync = (semanticEnabled || lexicalEnabled) && request.args.sync !== false
   const scope = sessionScope(request.args, request.context)
   const maxSearchLimit = request.args.maxSearchLimit ?? MAX_SEARCH_LIMIT
-  const db = new HistorySources(request.args)
+  const { history: db, release: releaseHistory } = acquireHistory(request.args, cache)
+  const providerLease = semanticEnabled ? acquireProvider(cache) : undefined
   const options = {
     limit: clampNumber(request.args.n, DEFAULT_SEARCH_LIMIT, 1, maxSearchLimit),
     excludeSubagents: excludeSubagentsInScope(request.args.excludeSubagents, scope),
@@ -264,7 +348,7 @@ async function executeHistorySearch(
         request.args.queries,
         options,
         { semantic: semanticEnabled, shard: request.args.shard },
-        semanticEnabled ? new OllamaEmbeddingProvider() : undefined,
+        providerLease?.provider,
       )
       return JSON.stringify({
         lists: result.lists.map((rows) => rows.map(formatSearchResult)),
@@ -276,21 +360,22 @@ async function executeHistorySearch(
       return formatSearchResponse(request, rows)
     }
 
-    const provider = semanticEnabled ? new OllamaEmbeddingProvider() : undefined
     const result = await db.search(
       query,
       options,
       { semantic: semanticEnabled, lexical: lexicalEnabled, sync: shouldSync },
-      provider,
+      providerLease?.provider,
     )
     return formatSearchResponse(request, result.rows, result.sync, result.notice)
   } finally {
-    db.close()
+    releaseHistory()
+    providerLease?.release()
   }
 }
 
 function executeHistoryReadWindow(
   request: Extract<HistoryWorkerRequest, { readonly kind: 'read' | 'read-window' }>,
+  cache?: PersistentWorkerCache,
 ): TranscriptWindow {
   const cursorValue = request.args.cursor
 
@@ -300,13 +385,13 @@ function executeHistoryReadWindow(
 
   const mode = parseReadMode(request.args.mode)
   const limit = clampNumber(request.args.n, DEFAULT_READ_LIMIT, 1, MAX_READ_LIMIT)
-  const db = new HistorySources(request.args)
+  const { history: db, release } = acquireHistory(request.args, cache)
 
   try {
     const readOptions = { mode, limit }
     return db.read(cursorValue, readOptions)
   } finally {
-    db.close()
+    release()
   }
 }
 

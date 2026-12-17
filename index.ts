@@ -22,8 +22,8 @@ import { type FindWindow, findEvidence, STANDARD_FALLBACK_NOTICE } from './src/f
 import { historyWorkers } from './src/find-workers.js'
 import { focusedRead } from './src/focus.js'
 import {
-  executeNodeWorker,
   forwardSessionInterruptions,
+  PersistentWorkerPool,
   SessionWorkerAbortRegistry,
 } from './src/node-worker-client.js'
 import { RecallRuns } from './src/recall-run.js'
@@ -124,13 +124,33 @@ export const RecallPlugin = Plugin.define({
       ? await registerAutocomplete(context, WORKER_DIR)
       : await registerDisabledAutocomplete(context)
     const workers = new SessionWorkerAbortRegistry()
+    const workerPool = new PersistentWorkerPool(
+      WORKER_DIR,
+      Math.max(4, (configuredJudge?.find.searchShards ?? 2) * 2),
+    )
+    const runWorker = (
+      payload: Parameters<PersistentWorkerPool['execute']>[0],
+      signal: AbortSignal,
+    ) => workerPool.execute(payload, signal)
     const runs = new RecallRuns(configuredJudge?.maxRunTokens ?? 0)
+    const pendingSync = new Set<string>()
     const eventSubscription = new AbortController()
     let interruptionError: unknown
     const interruptionForwarder = forwardSessionInterruptions(
       context.event.subscribe({ signal: eventSubscription.signal }),
       workers,
-      (sessionID) => runs.end(sessionID),
+      (sessionID) => {
+        runs.end(sessionID)
+        if (!pendingSync.delete(sessionID)) return
+        void runWorker(
+          {
+            kind: 'search',
+            args: { q: 'sync', n: 1, format: 'json' } as HistorySearchWorkerArgs,
+            context: { sessionID },
+          },
+          new AbortController().signal,
+        ).catch(() => undefined)
+      },
     ).catch((error: unknown) => {
       if (!eventSubscription.signal.aborted) interruptionError = error
     })
@@ -149,17 +169,18 @@ export const RecallPlugin = Plugin.define({
     })
 
     if (configuredJudge !== undefined) {
+      let chunksWarmed = false
       await context.session.hook('context', (request) => {
         if (activeJudge === undefined || String(request.agent) !== RECALL_AGENT_NAME) return
         void runs
           .get(request.sessionID)
-          .prepare(() =>
-            executeNodeWorker(
-              WORKER_DIR,
-              { kind: 'sync-lexical', args: {} },
-              new AbortController().signal,
-            ),
+          .prepare(() => runWorker({ kind: 'warm', args: {} }, new AbortController().signal))
+        if (!chunksWarmed) {
+          chunksWarmed = true
+          void runWorker({ kind: 'warm-chunks', args: {} }, new AbortController().signal).catch(
+            () => undefined,
           )
+        }
       })
     }
 
@@ -247,8 +268,7 @@ export const RecallPlugin = Plugin.define({
         currentSession: request.currentSession,
       }
       if (request.queries.length === 0) {
-        return executeNodeWorker(
-          WORKER_DIR,
+        return runWorker(
           { kind: 'session-index', args: scope as SessionIndexWorkerArgs, context: scopeContext },
           signal,
         )
@@ -256,8 +276,7 @@ export const RecallPlugin = Plugin.define({
       const pages = await Promise.all(
         request.queries.map(
           async (q) =>
-            `### history_search q=${JSON.stringify(q)}\n${await executeNodeWorker(
-              WORKER_DIR,
+            `### history_search q=${JSON.stringify(q)}\n${await runWorker(
               {
                 kind: 'search',
                 args: { ...scope, q } as HistorySearchWorkerArgs,
@@ -270,8 +289,6 @@ export const RecallPlugin = Plugin.define({
       return pages.join('\n\n')
     }
     await context.session.hook('prompt', async () => {
-      // Native configuration transforms can register after plugin setup. Prompt
-      // admission runs after startup, before model selection, so reapply here.
       await refreshSurface(async () => {
         await refreshModels()
         const { data: agent } = await context.agent.get({ agentID: RECALL_AGENT_NAME })
@@ -308,11 +325,7 @@ export const RecallPlugin = Plugin.define({
             const args = input as HistorySearchWorkerArgs
             const scopeContext = await callerScope(toolContext.sessionID)
             const content = await workers.run(toolContext.sessionID, (signal) =>
-              executeNodeWorker(
-                WORKER_DIR,
-                { kind: 'search', args, context: scopeContext },
-                signal,
-              ),
+              runWorker({ kind: 'search', args, context: scopeContext }, signal),
             )
             return { content }
           },
@@ -363,7 +376,7 @@ export const RecallPlugin = Plugin.define({
             usableJudge() === undefined ||
             criteria.length === 0 ||
             args.cursor === undefined
-              ? executeNodeWorker(WORKER_DIR, { kind: 'read', args }, signal)
+              ? runWorker({ kind: 'read', args }, signal)
               : focusedRead(args.cursor, criteria, args.n ?? FOCUSED_READ_SEGMENTS, {
                   judge,
                   run: runs.get(toolContext.sessionID),
@@ -373,6 +386,7 @@ export const RecallPlugin = Plugin.define({
                     workerDir: WORKER_DIR,
                     context: { sessionID: toolContext.sessionID },
                     signal,
+                    runWorker,
                   }),
                 }),
           )
@@ -406,8 +420,7 @@ export const RecallPlugin = Plugin.define({
           async execute(input, toolContext) {
             const scopeContext = await callerScope(toolContext.sessionID)
             const content = await workers.run(toolContext.sessionID, (signal) =>
-              executeNodeWorker(
-                WORKER_DIR,
+              runWorker(
                 {
                   kind: 'session-index',
                   args: input as SessionIndexWorkerArgs,
@@ -447,8 +460,7 @@ export const RecallPlugin = Plugin.define({
         async execute(input, toolContext) {
           const session = await context.session.get({ sessionID: toolContext.sessionID })
           const content = await workers.run(toolContext.sessionID, (signal) =>
-            executeNodeWorker(
-              WORKER_DIR,
+            runWorker(
               {
                 kind: 'session-save',
                 args: input as SessionSaveWorkerArgs,
@@ -490,6 +502,11 @@ export const RecallPlugin = Plugin.define({
             before: { type: 'string', description: 'Active before ISO date/time.' },
             directory: { type: 'string', description: 'Exact session directory.' },
             currentSession: CURRENT_SESSION_SCHEMA,
+            maxChars: {
+              type: 'number',
+              description:
+                'Optional output budget in chars (4000-28000, default 16000). Use smaller values when running multiple history_find calls in parallel.',
+            },
           },
           required: ['criteria'],
         },
@@ -503,6 +520,7 @@ export const RecallPlugin = Plugin.define({
             readonly before?: string
             readonly directory?: string
             readonly currentSession?: CurrentSessionScope
+            readonly maxChars?: number
           }
           const sessionID = toolContext.sessionID
           const scopeContext = await callerScope(sessionID)
@@ -526,6 +544,7 @@ export const RecallPlugin = Plugin.define({
               currentSession,
               directory: request.directory,
               signal,
+              runWorker,
             })
           const callerRead = async (signal: AbortSignal) =>
             usableJudge() === undefined
@@ -541,9 +560,14 @@ export const RecallPlugin = Plugin.define({
             currentSession === 'only'
               ? callerRead(signal)
               : usableJudge() === undefined
-                ? `judge unavailable: ${STANDARD_FALLBACK_NOTICE}\n${await standard(signal)}`
+                ? `judge unavailable: ${STANDARD_FALLBACK_NOTICE}\n${await runs.get(sessionID).ready.then(() => standard(signal))}`
                 : findEvidence(
-                    { queries, criteria: request.criteria, window },
+                    {
+                      queries,
+                      criteria: request.criteria,
+                      window,
+                      ...(request.maxChars === undefined ? {} : { maxChars: request.maxChars }),
+                    },
                     {
                       judge,
                       run: runs.get(sessionID),
@@ -554,19 +578,7 @@ export const RecallPlugin = Plugin.define({
                     },
                   ),
           )
-          void executeNodeWorker(
-            WORKER_DIR,
-            {
-              kind: 'search',
-              args: {
-                q: request.queries?.[0] ?? request.criteria[0] ?? 'sync',
-                n: 1,
-                format: 'json',
-              } as HistorySearchWorkerArgs,
-              context: scopeContext,
-            },
-            new AbortController().signal,
-          ).catch(() => undefined)
+          pendingSync.add(sessionID)
           return { content }
         },
       })
@@ -577,6 +589,7 @@ export const RecallPlugin = Plugin.define({
       await stopAutocomplete()
       eventSubscription.abort()
       workers.dispose()
+      workerPool.dispose()
       await admissionRefresh
       await interruptionForwarder
       if (interruptionError !== undefined) throw interruptionError

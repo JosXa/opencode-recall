@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
 
 import { loadConfig } from './config.js'
@@ -15,10 +15,11 @@ import {
   type DigestParts,
   type Filters,
   LexicalIndex,
+  prepareSessionFilter,
   type SessionHeader,
 } from './lexical-index.js'
 import type { SessionPart } from './passages.js'
-import { Database } from './sqlite.js'
+import { Database, type SqliteBindValue } from './sqlite.js'
 
 const INDEX_SCHEMA_VERSION = '3'
 
@@ -83,6 +84,7 @@ export class RecallSidecarIndex {
     this.#db = new Database(path, { vectors: true })
     enableWal(this.#db)
     this.#db.exec('pragma busy_timeout = 2500')
+    this.#db.exec('pragma mmap_size = 536870912')
     this.#db.exec(`
       create table if not exists metadata (
         key text primary key,
@@ -114,6 +116,7 @@ export class RecallSidecarIndex {
       create index if not exists chunk_source_updated_idx on chunk(source_updated);
       create index if not exists chunk_message_id_idx on chunk(message_id);
       create index if not exists chunk_session_id_idx on chunk(session_id);
+      create index if not exists chunk_role_idx on chunk(role);
     `)
     this.#ensureSourceColumn()
     this.#setMetadata('schema_version', INDEX_SCHEMA_VERSION)
@@ -322,8 +325,21 @@ export class RecallSidecarIndex {
     }
   }
 
-  public syncLexicalHistory(history: HistoryDatabase): SyncResult {
+  public syncLexicalHistory(history: HistoryDatabase, sourcePath?: string): SyncResult {
     const start = performance.now()
+    const fingerprint = sourcePath === undefined ? undefined : sourceFileFingerprint(sourcePath)
+    if (
+      fingerprint !== undefined &&
+      this.#lexical.hasIndexedRows() &&
+      this.#getMetadata(LEXICAL_FINGERPRINT_KEY) === fingerprint
+    ) {
+      return {
+        elapsedMs: performance.now() - start,
+        indexedRows: 0,
+        deletedRows: 0,
+        lockAcquired: true,
+      }
+    }
     if (!this.#acquireLock()) {
       return emptySyncResult(start)
     }
@@ -344,13 +360,14 @@ export class RecallSidecarIndex {
           history,
           () => lockLost || !this.#refreshLock(),
         )
+        if (fingerprint !== undefined) this.#setMetadata(LEXICAL_FINGERPRINT_KEY, fingerprint)
         return { ...result, elapsedMs: performance.now() - start }
       }
 
       const sessionIds =
         changes.mode === 'full'
           ? changes.sessionIds
-          : this.#includeDeletedSessionIds(history, changes.sessionIds)
+          : this.#includeDeletedLexicalSessionIds(history, changes.sessionIds)
       const partIds = indexablePartIds(changes.rows)
       const result = this.#withOwnedLock(() => {
         const reconciled =
@@ -360,6 +377,7 @@ export class RecallSidecarIndex {
         if (changes.cursor !== undefined) {
           this.#setEventCursor('lexical', changes.cursor)
         }
+        if (fingerprint !== undefined) this.#setMetadata(LEXICAL_FINGERPRINT_KEY, fingerprint)
         return reconciled
       }, lockLost)
       return { ...result, elapsedMs: performance.now() - start, lockAcquired: true }
@@ -367,6 +385,12 @@ export class RecallSidecarIndex {
       clearInterval(lockHeartbeat)
       this.#releaseLock()
     }
+  }
+
+  public warmChunkPages(): void {
+    this.#db
+      .query<{ readonly total: number }, []>('select sum(length(embedding)) as total from chunk')
+      .get()
   }
 
   public lexicalSearch(query: string, options: SearchOptions): SearchRow[] {
@@ -419,12 +443,10 @@ export class RecallSidecarIndex {
     }
 
     const terms = tokenizeQuery(query)
-    // Preserve Unicode substring boosts while native SQLite scores the vectors.
     this.#db.scalar('recall_keyword_boost', (text) =>
       terms.length === 0 ? 0 : (matchedTermCount(text, terms) / terms.length) * MAX_KEYWORD_BOOST,
     )
-    // Materialize only the best IDs before fetching their text and metadata.
-    // Embeddings stay in SQLite, avoiding an entire corpus of JS objects and copies.
+    const filter = chunkFilter(this.#db, options, model, queryEmbedding.length)
     return this.#db
       .query<SearchRow>(`
         with candidates as materialized (
@@ -433,14 +455,7 @@ export class RecallSidecarIndex {
               + recall_keyword_boost(text) as score,
             time_created
           from chunk
-          where model = ? and dims = ?
-            and (? is null or time_created >= ?)
-            and (? is null or time_created <= ?)
-            and (? is null or directory = ?)
-            and (? is null or session_id not in (select value from json_each(?)))
-            and (? is null or session_id = ?)
-            and (? is null or session_id in (select value from json_each(?)))
-            and (? is null or role = ?)
+          where ${filter.sql}
           order by score desc, time_created desc, rowid
           limit ?
         )
@@ -453,22 +468,7 @@ export class RecallSidecarIndex {
       `)
       .all(
         float32ToBlob(queryEmbedding),
-        model,
-        queryEmbedding.length,
-        options.after ?? null,
-        options.after ?? null,
-        options.before ?? null,
-        options.before ?? null,
-        options.directory ?? null,
-        options.directory ?? null,
-        excludedSessionsParam(options),
-        excludedSessionsParam(options),
-        options.onlySessionId ?? null,
-        options.onlySessionId ?? null,
-        options.sessionIds === undefined ? null : JSON.stringify(options.sessionIds),
-        options.sessionIds === undefined ? null : JSON.stringify(options.sessionIds),
-        options.role ?? null,
-        options.role ?? null,
+        ...filter.params,
         Math.max(options.limit, SEMANTIC_CANDIDATE_LIMIT),
       )
   }
@@ -481,6 +481,7 @@ export class RecallSidecarIndex {
   ): SearchRow[][] {
     const first = embeddings[0]
     if (first === undefined || embeddings.length !== queries.length) return queries.map(() => [])
+    const filter = chunkFilter(this.#db, options, model, first.length)
     const columns = embeddings.map(
       (_, index) => `coalesce(1 - vec_distance_cosine(embedding, ?), 0) as s${index}`,
     )
@@ -490,19 +491,12 @@ export class RecallSidecarIndex {
         : `max(${embeddings.map((_, index) => `s${index}`).join(', ')})`
     const candidates = this.#db
       .query<SearchRow & { readonly [column: `s${number}`]: number }>(`
-        with scored as materialized (
+        with candidates as materialized (
           select rowid, time_created, ${columns.join(', ')}
           from chunk
-          where model = ? and dims = ?
-            and (? is null or time_created >= ?)
-            and (? is null or time_created <= ?)
-            and (? is null or directory = ?)
-            and (? is null or session_id not in (select value from json_each(?)))
-            and (? is null or session_id = ?)
-            and (? is null or session_id in (select value from json_each(?)))
-            and (? is null or role = ?)
-        ), candidates as materialized (
-          select * from scored order by ${best} desc, time_created desc, rowid limit ?
+          where ${filter.sql}
+          order by ${best} desc, time_created desc, rowid
+          limit ?
         )
         select c.session_id as sessionId, c.session_title as sessionTitle,
           c.directory, c.message_id as messageId, c.part_id as partId,
@@ -512,22 +506,7 @@ export class RecallSidecarIndex {
       `)
       .all(
         ...embeddings.map(float32ToBlob),
-        model,
-        first.length,
-        options.after ?? null,
-        options.after ?? null,
-        options.before ?? null,
-        options.before ?? null,
-        options.directory ?? null,
-        options.directory ?? null,
-        excludedSessionsParam(options),
-        excludedSessionsParam(options),
-        options.onlySessionId ?? null,
-        options.onlySessionId ?? null,
-        options.sessionIds === undefined ? null : JSON.stringify(options.sessionIds),
-        options.sessionIds === undefined ? null : JSON.stringify(options.sessionIds),
-        options.role ?? null,
-        options.role ?? null,
+        ...filter.params,
         Math.max(options.limit, SEMANTIC_CANDIDATE_LIMIT) * embeddings.length,
       )
     return queries.map((query, index) => {
@@ -669,6 +648,20 @@ export class RecallSidecarIndex {
       }
     }
     return deletedRows
+  }
+
+  #includeDeletedLexicalSessionIds(
+    history: HistoryDatabase,
+    changedSessionIds: readonly string[],
+  ): string[] {
+    const sourceSessionIds = new Set(history.readSessionIds())
+    const sessionIds = new Set(changedSessionIds)
+    for (const sessionId of this.#lexical.indexedSessionIds()) {
+      if (!sourceSessionIds.has(sessionId)) {
+        sessionIds.add(sessionId)
+      }
+    }
+    return [...sessionIds]
   }
 
   #includeDeletedSessionIds(
@@ -984,10 +977,65 @@ export class RecallSidecarIndex {
   }
 }
 
-function excludedSessionsParam(options: SearchOptions): string | null {
-  return options.excludeSessionIds === undefined || options.excludeSessionIds.length === 0
-    ? null
-    : JSON.stringify(options.excludeSessionIds)
+const LEXICAL_FINGERPRINT_KEY = `source_fingerprint_v${INDEX_SCHEMA_VERSION}_lexical`
+
+const QUIET_SOURCE_MS = 5_000
+
+function fileStamp(path: string, now: number): string | undefined {
+  try {
+    const info = statSync(path)
+    if (now - info.mtimeMs < QUIET_SOURCE_MS) return undefined
+    return `${info.size}:${Math.trunc(info.mtimeMs)}`
+  } catch {
+    return 'none'
+  }
+}
+
+function sourceFileFingerprint(path: string): string | undefined {
+  const now = Date.now()
+  const main = fileStamp(path, now)
+  const wal = fileStamp(`${path}-wal`, now)
+  if (main === undefined || wal === undefined) return undefined
+  return `${main}|${wal}`
+}
+
+function chunkFilter(
+  db: Database,
+  options: SearchOptions,
+  model: string,
+  dims: number,
+): { readonly sql: string; readonly params: SqliteBindValue[] } {
+  const clauses: string[] = ['model = ?', 'dims = ?']
+  const params: SqliteBindValue[] = [model, dims]
+  if (options.after !== undefined) {
+    clauses.push('time_created >= ?')
+    params.push(options.after)
+  }
+  if (options.before !== undefined) {
+    clauses.push('time_created <= ?')
+    params.push(options.before)
+  }
+  if (options.directory !== undefined) {
+    clauses.push('directory = ?')
+    params.push(options.directory)
+  }
+  if (options.excludeSessionIds !== undefined && options.excludeSessionIds.length > 0) {
+    clauses.push('session_id not in (select value from json_each(?))')
+    params.push(JSON.stringify(options.excludeSessionIds))
+  }
+  if (options.onlySessionId !== undefined) {
+    clauses.push('session_id = ?')
+    params.push(options.onlySessionId)
+  }
+  if (options.sessionIds !== undefined) {
+    prepareSessionFilter(db, options.sessionIds)
+    clauses.push('session_id in (select id from recall_session_filter)')
+  }
+  if (options.role !== undefined) {
+    clauses.push('role = ?')
+    params.push(options.role)
+  }
+  return { sql: clauses.join(' and '), params }
 }
 
 function normalizeIndexText(text: string): string {

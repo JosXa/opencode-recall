@@ -23,11 +23,20 @@ import {
 } from './sources.js'
 import type { TranscriptWindow } from './transcript.js'
 
+interface CachedMainSessionIds {
+  readonly ids: readonly string[]
+  readonly expiresAt: number
+}
+
 interface OpenSource {
   readonly source: ResolvedSource
   readonly history: HistoryDatabase
   sidecar?: RecallSidecarIndex
+  mainIds?: CachedMainSessionIds | undefined
+  mainIdsNoAutomations?: CachedMainSessionIds | undefined
 }
+
+const MAIN_SESSION_IDS_TTL_MS = 15_000
 
 export interface SessionScanOptions {
   readonly maxSessions: number
@@ -89,15 +98,28 @@ export class HistorySources {
 
   public async sync(provider: EmbeddingProvider, options: SyncOptions = {}): Promise<SyncResult> {
     const results: SyncResult[] = []
-    for (const entry of this.#available())
+    for (const entry of this.#available()) {
+      entry.mainIds = undefined
+      entry.mainIdsNoAutomations = undefined
       results.push(await this.#index(entry).syncHistory(entry.history, provider, options))
+    }
     return combineSync(results)
   }
 
   public syncLexical(): SyncResult {
     return combineSync(
-      this.#available().map((entry) => this.#index(entry).syncLexicalHistory(entry.history)),
+      this.#available().map((entry) => {
+        entry.mainIds = undefined
+        entry.mainIdsNoAutomations = undefined
+        return this.#index(entry).syncLexicalHistory(entry.history, entry.source.path)
+      }),
     )
+  }
+
+  public warmChunkPages(): void {
+    for (const entry of this.#available()) {
+      this.#index(entry).warmChunkPages()
+    }
   }
 
   public async promptExamples(
@@ -327,7 +349,7 @@ export class HistorySources {
   public scanSessions(options: SessionScanOptions): SessionScanResult {
     const headers = this.#scopedSources(scanFilters(options))
       .flatMap(({ entry, scoped: local }) => {
-        const filters = { ...local, sessionIds: entry.history.mainSessionIds(true) }
+        const filters = { ...local, sessionIds: cachedMainSessionIds(entry, true) }
         const scoped = options.directory !== undefined
         return this.#index(entry)
           .sessionHeaders(
@@ -396,6 +418,12 @@ export class HistorySources {
     return this.#window(normalizeWindow(entry.history.readSession(cursor.sessionId)), entry.source)
   }
 
+  public warmMainSessions(): void {
+    for (const entry of this.#available()) {
+      cachedMainSessionIds(entry, false)
+    }
+  }
+
   #route(value: string) {
     const cursor = decodeCursor(value)
     if (cursor.sourceId !== undefined) {
@@ -403,7 +431,16 @@ export class HistorySources {
       if (source === undefined) throw new Error(`Unknown Recall source: ${cursor.sourceId}`)
       if (!sourceAvailable(source))
         throw new Error(`Recall source ${source.id} is unavailable: ${source.path}`)
-      return { entry: this.#entry(source), cursor }
+      const entry = this.#entry(source)
+      if (entry.history.containsCursor(cursor)) return { entry, cursor }
+      const fallback = this.#available().filter(
+        (candidate) =>
+          candidate.source.id !== source.id && candidate.history.containsCursor(cursor),
+      )
+      if (fallback.length === 1 && fallback[0] !== undefined) {
+        return { entry: fallback[0], cursor: { ...cursor, sourceId: fallback[0].source.id } }
+      }
+      return { entry, cursor }
     }
     const matches = this.#available().filter((entry) => entry.history.containsCursor(cursor))
     if (matches.length > 1)
@@ -500,6 +537,19 @@ function scopedOptions<T extends SessionScope>(options: T, sourceId: string): T 
   }
 }
 
+function cachedMainSessionIds(
+  entry: OpenSource,
+  excludeAutomations: boolean | undefined,
+): readonly string[] {
+  const now = Date.now()
+  const key = excludeAutomations ? 'mainIdsNoAutomations' : 'mainIds'
+  const cached = entry[key]
+  if (cached !== undefined && cached.expiresAt > now) return cached.ids
+  const ids = entry.history.mainSessionIds(excludeAutomations)
+  entry[key] = { ids, expiresAt: now + MAIN_SESSION_IDS_TTL_MS }
+  return ids
+}
+
 function searchScope(
   entry: OpenSource,
   options: SearchOptions,
@@ -507,7 +557,7 @@ function searchScope(
 ): SearchOptions | undefined {
   const scoped = scopedOptions(options, entry.source.id)
   if (scoped === undefined || !options.excludeSubagents) return scoped
-  return { ...scoped, sessionIds: entry.history.mainSessionIds(excludeAutomations) }
+  return { ...scoped, sessionIds: cachedMainSessionIds(entry, excludeAutomations) }
 }
 
 function scanFilters(options: SessionScanOptions): SearchOptions {

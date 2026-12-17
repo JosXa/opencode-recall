@@ -1,8 +1,44 @@
-import { executeWorkerRequest } from './worker-actions.js'
+import { createInterface } from 'node:readline'
+import {
+  closeWorkerCache,
+  createWorkerCache,
+  executeWorkerRequest,
+  type PersistentWorkerCache,
+} from './worker-actions.js'
 import type { HistoryWorkerRequest, HistoryWorkerResponse } from './worker-protocol.js'
 
-const response = await executeMain()
-process.stdout.write(JSON.stringify(response))
+if (process.argv.includes('--persistent')) {
+  await runPersistent()
+} else {
+  const response = await executeMain()
+  process.stdout.write(JSON.stringify(response))
+}
+
+async function runPersistent(): Promise<void> {
+  const cache = createWorkerCache()
+  const lines = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY })
+  try {
+    for await (const line of lines) {
+      const trimmed = line.trim()
+      if (trimmed.length === 0) continue
+      const response = await executeLine(trimmed, cache)
+      process.stdout.write(`${JSON.stringify(response)}\n`)
+    }
+  } finally {
+    closeWorkerCache(cache)
+  }
+}
+
+async function executeLine(
+  input: string,
+  cache: PersistentWorkerCache,
+): Promise<HistoryWorkerResponse> {
+  try {
+    return { ok: true, data: await executeWorkerRequest(parseRequest(input), cache) }
+  } catch (error) {
+    return { ok: false, error: { message: errorMessage(error) } }
+  }
+}
 
 async function executeMain(): Promise<HistoryWorkerResponse> {
   try {
@@ -46,7 +82,9 @@ function isHistoryWorkerRequest(value: unknown): value is HistoryWorkerRequest {
     kind === 'read-window' ||
     kind === 'session-digest' ||
     kind === 'focus-transcripts' ||
-    kind === 'sync-lexical'
+    kind === 'sync-lexical' ||
+    kind === 'warm' ||
+    kind === 'warm-chunks'
   ) {
     return isRecord(args)
   }
