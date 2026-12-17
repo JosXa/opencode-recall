@@ -2,7 +2,7 @@ import { BoxRenderable, TextareaRenderable } from '@opentui/core'
 import { createTestRenderer } from '@opentui/core/testing'
 import { expect, test } from 'bun:test'
 import { AutocompleteCaret } from '../src/autocomplete-caret.js'
-import { AutocompleteGhost } from '../src/autocomplete-ghost.js'
+import { AutocompleteGhost, mixGhostColor } from '../src/autocomplete-ghost.js'
 
 async function mount(text: string) {
   const setup = await createTestRenderer({ width: 40, height: 8 })
@@ -84,4 +84,47 @@ test('paints the generation dot in the caret cell', async () => {
   caret.update(editor, false)
   expect((await rows())[0]).toBe('Review')
   renderer.destroy()
+})
+
+test('paints the next Right-arrow fragment brighter than the remaining ghost preview', async () => {
+  const setup = await createTestRenderer({ width: 40, height: 6 })
+  const box = new BoxRenderable(setup.renderer, { width: 35, flexDirection: 'column' })
+  const editor = new TextareaRenderable(setup.renderer, {
+    width: 35,
+    minHeight: 1,
+    maxHeight: 4,
+    initialValue: 'run ',
+  })
+  const ghost = new AutocompleteGhost(setup.renderer, {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    visible: false,
+    fg: '#606060',
+    primaryFg: '#b0b0b0',
+    zIndex: 50,
+  })
+  box.add(editor)
+  box.add(ghost)
+  setup.renderer.root.add(box)
+  editor.focus()
+  editor.cursorOffset = 4
+  await setup.renderOnce()
+  ghost.update(editor, 'the tests and push', false, 9)
+  await setup.renderOnce()
+  await setup.renderOnce()
+  const frame = setup.captureSpans()
+  const line = frame.lines[0]?.spans ?? []
+  const text = line.map((span) => span.text).join('').trimEnd()
+  expect(text).toBe('run the tests and push')
+  const primarySpan = line.find((span) => span.text.includes('the tests'))
+  const secondarySpan = line.find((span) => span.text.includes('and push'))
+  expect(primarySpan?.fg).toBeDefined()
+  expect(secondarySpan?.fg).toBeDefined()
+  expect(primarySpan?.fg).not.toEqual(secondarySpan?.fg)
+  if (primarySpan && secondarySpan) {
+    const mixed = mixGhostColor(primarySpan.fg, secondarySpan.fg, 0.5)
+    expect(mixed.r).toBeGreaterThan(0)
+  }
+  setup.renderer.destroy()
 })

@@ -132,14 +132,15 @@ export class HistorySources {
     } = {},
   ): Promise<PromptExample[]> {
     const trimmedPrefix = prefix.trim()
-    if (!trimmedPrefix) return []
-    const available = this.#available()
-    if (available.length === 0) return []
     const situationTail = (context.situation ?? '').replaceAll(/\s+/gu, ' ').trim().slice(-256)
-    const texts = situationTail.length >= 24 ? [trimmedPrefix, situationTail] : [trimmedPrefix]
-    const [prefixVector, situationVector] = await provider.embed(texts).catch((error: unknown) => {
-      throw new Error(LEXICAL_FALLBACK_NOTICE, { cause: error })
-    })
+    const hasSituation = situationTail.length >= 24
+    const available = trimmedPrefix || hasSituation ? this.#available() : []
+    if (available.length === 0) return []
+    const { prefixVector, situationVector } = await embedPromptInputs(
+      trimmedPrefix,
+      hasSituation ? situationTail : '',
+      provider,
+    )
     const now = Date.now()
     const baseOptions: SearchOptions = {
       limit: 40,
@@ -155,16 +156,18 @@ export class HistorySources {
       const scoped = searchScope(entry, baseOptions, true)
       if (scoped === undefined) continue
       const index = this.#index(entry)
-      collectPrefixExamples(
-        entry,
-        index,
-        trimmedPrefix,
-        scoped,
-        provider.model,
-        prefixVector,
-        score,
-        prefixScored,
-      )
+      if (trimmedPrefix) {
+        collectPrefixExamples(
+          entry,
+          index,
+          trimmedPrefix,
+          scoped,
+          provider.model,
+          prefixVector,
+          score,
+          prefixScored,
+        )
+      }
       if (situationVector !== undefined) {
         collectSituationExamples(
           entry,
@@ -615,7 +618,7 @@ function makeExampleScorer(
   now: number,
 ): ExampleScorer {
   return (prompt, base, directory, timeCreated) => {
-    const exactPrefix = prompt.toLowerCase().startsWith(prefixLow) ? 0.3 : 0
+    const exactPrefix = prefixLow.length > 0 && prompt.toLowerCase().startsWith(prefixLow) ? 0.3 : 0
     const sameDir = targetDirectory !== undefined && directory === targetDirectory ? 0.08 : 0
     const ageDays = Math.max(0, (now - timeCreated) / 86_400_000)
     return base + exactPrefix + sameDir + 0.06 * Math.exp(-ageDays / 30)
@@ -625,6 +628,24 @@ function makeExampleScorer(
 function recordExample(map: Map<string, number>, prompt: string, score: number): void {
   const existing = map.get(prompt)
   if (existing === undefined || score > existing) map.set(prompt, score)
+}
+
+async function embedPromptInputs(
+  prefix: string,
+  situationTail: string,
+  provider: EmbeddingProvider,
+): Promise<{
+  readonly prefixVector: Float32Array | undefined
+  readonly situationVector: Float32Array | undefined
+}> {
+  const texts = [...(prefix ? [prefix] : []), ...(situationTail ? [situationTail] : [])]
+  const vectors = await provider.embed(texts).catch((error: unknown) => {
+    throw new Error(LEXICAL_FALLBACK_NOTICE, { cause: error })
+  })
+  return {
+    prefixVector: prefix ? vectors[0] : undefined,
+    situationVector: situationTail ? vectors[prefix ? 1 : 0] : undefined,
+  }
 }
 
 const SITUATION_WINDOW_MS = 90 * 86_400_000

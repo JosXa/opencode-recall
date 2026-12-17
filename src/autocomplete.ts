@@ -12,6 +12,7 @@ import {
   isRpcUnavailable,
   ProviderGeneration,
   type RefineInput,
+  type SetPresenceInput,
   type SuggestInput,
   type SuggestOutput,
   type WarmExamplesInput,
@@ -167,15 +168,20 @@ function typingDraftTailInstruction(text: string): string {
   return 'Return only the JSON object with the continuation string.'
 }
 
-export function typingUserPrompt(input: SuggestInput, examples: readonly PromptExample[]): string {
+export function typingTurnContext(input: SuggestInput): string {
+  return `Turn context (stable for this turn):\n${JSON.stringify({
+    ...(input.recentUsers && input.recentUsers.length > 0
+      ? { earlierInThisSession: input.recentUsers }
+      : {}),
+    previousUser: input.previousUser ?? '',
+    situation: input.situation,
+  })}`
+}
+
+export function typingDraftPrompt(input: SuggestInput, examples: readonly PromptExample[]): string {
   return [
     JSON.stringify({
-      ...(input.recentUsers && input.recentUsers.length > 0
-        ? { earlierInThisSession: input.recentUsers }
-        : {}),
-      previousUser: input.previousUser ?? '',
       history: examples,
-      situation: input.situation,
       draft: input.text,
     }),
     `JSON continuation of this USER draft:\n${input.text}`,
@@ -183,17 +189,32 @@ export function typingUserPrompt(input: SuggestInput, examples: readonly PromptE
   ].join('\n')
 }
 
+export function typingUserPrompt(input: SuggestInput, examples: readonly PromptExample[]): string {
+  return `${typingTurnContext(input)}\n${typingDraftPrompt(input, examples)}`
+}
+
+interface GenerationPrompt {
+  readonly system: string | undefined
+  readonly cachedContext: string | undefined
+  readonly prompt: string
+}
+
 function buildGenerationPrompt(
   input: SuggestInput,
   examples: readonly PromptExample[],
-): { readonly system: string | undefined; readonly prompt: string } {
+): GenerationPrompt {
   if (input.mode !== 'typing') {
-    return { system: undefined, prompt: suggestionPrompt(input, examples) }
+    return {
+      system: undefined,
+      cachedContext: undefined,
+      prompt: suggestionPrompt(input, examples),
+    }
   }
   const repoAgents = readRepoAgentsMd(input.directory)
   return {
     system: typingSystemPrompt(repoAgents),
-    prompt: typingUserPrompt(input, examples),
+    cachedContext: typingTurnContext(input),
+    prompt: typingDraftPrompt(input, examples),
   }
 }
 
@@ -386,6 +407,7 @@ export async function registerDisabledAutocomplete(
   }
   const registration = await context.rpc.register(Autocomplete, {
     prepare: async () => ({ enabled: false }),
+    setPresence: async () => ({ ok: false }),
     warmExamples: async () => ({ ready: false }),
     suggest: disabled,
     refine: disabled,
@@ -398,6 +420,30 @@ export type AutocompleteWorker = (
   signal: AbortSignal,
 ) => Promise<string>
 
+function situationCacheKey(sessionID: string, situation: string | undefined): string | undefined {
+  const tail = (situation ?? '').replaceAll(/\s+/gu, ' ').trim().slice(-256)
+  return tail.length >= 24 ? `${sessionID}\0${tail}` : undefined
+}
+
+function mergeWithSituationExamples(
+  prefixMatches: readonly PromptExample[],
+  situationMatches: readonly PromptExample[],
+): PromptExample[] {
+  const seen = new Set<string>()
+  const merged: PromptExample[] = []
+  for (const item of [
+    ...prefixMatches.slice(0, 7),
+    ...situationMatches,
+    ...prefixMatches.slice(7),
+  ]) {
+    if (merged.length >= 10) break
+    if (seen.has(item.prompt)) continue
+    seen.add(item.prompt)
+    merged.push(item)
+  }
+  return merged
+}
+
 export async function registerAutocomplete(
   context: Plugin.Context,
   workerDir: string,
@@ -405,6 +451,7 @@ export async function registerAutocomplete(
 ): Promise<() => Promise<void>> {
   const lifetime = new AbortController()
   const examples = new Map<string, { prefix: string; matches: PromptExample[] }>()
+  const situationExamples = new Map<string, PromptExample[]>()
   const jobs = new Map<AbortController, Promise<PromptExample[]>>()
   const inFlight = new Map<string, Promise<PromptExample[]>>()
   let revision = 0
@@ -428,6 +475,7 @@ export async function registerAutocomplete(
       .then((text) => {
         revision++
         examples.clear()
+        situationExamples.clear()
         notice = undefined
         return text
       })
@@ -448,50 +496,26 @@ export async function registerAutocomplete(
       jobs.delete(first)
     }
   }
-  const getExamples = (
-    input: {
-      readonly sessionID: string
-      readonly text: string
+  const fetchExamples = (
+    flightKey: string,
+    args: {
+      readonly prefix: string
       readonly directory?: string
       readonly situation?: string
     },
+    sessionID: string,
     requestSignal: AbortSignal,
-    allowPrefixReuse = false,
-  ) => {
-    const prefix = promptPrefix(input.text)
-    if (!prefix) return Promise.resolve([])
-    const cached = examples.get(input.sessionID)
-    if (cached?.prefix === prefix) return Promise.resolve(cached.matches)
-    const flightKey = `${input.sessionID}\0${prefix}`
+    onResult: (matches: PromptExample[]) => PromptExample[],
+  ): Promise<PromptExample[]> => {
     const pending = inFlight.get(flightKey)
     if (pending !== undefined) return pending
-    if (allowPrefixReuse && cached && prefix.startsWith(cached.prefix)) {
-      return Promise.resolve(cached.matches)
-    }
     const controller = new AbortController()
     const signal = AbortSignal.any([lifetime.signal, requestSignal, controller.signal])
     pruneJobs()
-    const observed = revision
-    const promise = invokeWorker(
-      {
-        kind: 'prompt-examples',
-        args: {
-          prefix,
-          ...(input.directory ? { directory: input.directory } : {}),
-          ...(input.situation ? { situation: input.situation } : {}),
-        },
-        context: { sessionID: input.sessionID },
-      },
-      signal,
-    )
+    const promise = invokeWorker({ kind: 'prompt-examples', args, context: { sessionID } }, signal)
       .then((text) => {
-        const matches = JSON.parse(text) as PromptExample[]
-        if (!warming && revision === observed) {
-          if (examples.size >= 8) examples.delete(examples.keys().next().value ?? '')
-          examples.set(input.sessionID, { prefix, matches })
-        }
         notice = undefined
-        return matches
+        return onResult(JSON.parse(text) as PromptExample[])
       })
       .catch((error: unknown) => {
         signal.throwIfAborted()
@@ -505,6 +529,93 @@ export async function registerAutocomplete(
     jobs.set(controller, promise)
     inFlight.set(flightKey, promise)
     return promise
+  }
+  const warmSituationExamples = (
+    input: {
+      readonly sessionID: string
+      readonly directory?: string
+      readonly situation?: string
+    },
+    requestSignal: AbortSignal,
+  ): Promise<PromptExample[]> => {
+    const sitKey = situationCacheKey(input.sessionID, input.situation)
+    if (sitKey === undefined) return Promise.resolve([])
+    const cached = situationExamples.get(sitKey)
+    if (cached !== undefined) return Promise.resolve(cached)
+    const observed = revision
+    return fetchExamples(
+      `sit\0${sitKey}`,
+      {
+        prefix: '',
+        ...(input.directory ? { directory: input.directory } : {}),
+        ...(input.situation ? { situation: input.situation } : {}),
+      },
+      input.sessionID,
+      requestSignal,
+      (matches) => {
+        if (!warming && revision === observed) {
+          if (situationExamples.size >= 8)
+            situationExamples.delete(situationExamples.keys().next().value ?? '')
+          situationExamples.set(sitKey, matches)
+        }
+        return matches
+      },
+    )
+  }
+  const storeSessionExamples = (
+    sessionID: string,
+    prefix: string,
+    observed: number,
+    matches: PromptExample[],
+  ): PromptExample[] => {
+    if (!warming && revision === observed) {
+      if (examples.size >= 8) examples.delete(examples.keys().next().value ?? '')
+      examples.set(sessionID, { prefix, matches })
+    }
+    return matches
+  }
+  const cachedPrefixExamples = (
+    sessionID: string,
+    prefix: string,
+    allowPrefixReuse: boolean,
+  ): PromptExample[] | undefined => {
+    const cached = examples.get(sessionID)
+    if (!cached) return undefined
+    if (cached.prefix === prefix) return cached.matches
+    return allowPrefixReuse && prefix.startsWith(cached.prefix) ? cached.matches : undefined
+  }
+  const getExamples = (
+    input: {
+      readonly sessionID: string
+      readonly text: string
+      readonly directory?: string
+      readonly situation?: string
+    },
+    requestSignal: AbortSignal,
+    allowPrefixReuse = false,
+  ) => {
+    const prefix = promptPrefix(input.text)
+    if (!prefix) return warmSituationExamples(input, requestSignal)
+    const flightKey = `${input.sessionID}\0${prefix}`
+    const pending = inFlight.get(flightKey)
+    if (pending !== undefined) return pending
+    const hit = cachedPrefixExamples(input.sessionID, prefix, allowPrefixReuse)
+    if (hit !== undefined) return Promise.resolve(hit)
+    const sitKey = situationCacheKey(input.sessionID, input.situation)
+    const cachedSituation = sitKey === undefined ? undefined : situationExamples.get(sitKey)
+    const observed = revision
+    const args = {
+      prefix,
+      ...(input.directory ? { directory: input.directory } : {}),
+      ...(cachedSituation === undefined && input.situation ? { situation: input.situation } : {}),
+    }
+    return fetchExamples(flightKey, args, input.sessionID, requestSignal, (rawMatches) => {
+      const merged =
+        cachedSituation && cachedSituation.length > 0
+          ? mergeWithSituationExamples(rawMatches, cachedSituation)
+          : rawMatches
+      return storeSessionExamples(input.sessionID, prefix, observed, merged)
+    })
   }
   // biome-ignore lint/complexity/useLiteralKeys: TypeScript requires bracket access for the host option index signature.
   const configured = context.options['autocompleteModel']
@@ -556,6 +667,7 @@ export async function registerAutocomplete(
     stream.lastEmitted = normalized.text
     emitDelta(stream.clientStreamID, normalized.text, normalized.forks)
   })
+  let providerSupportsCache = true
   let providerSupportsSystem = true
   const unwrapProviderResult = (result: { text: string; error?: string }): string => {
     if (result.error) throw new Error(result.error)
@@ -608,19 +720,56 @@ export async function registerAutocomplete(
       throw error
     }
   }
-  const callProvider = async (
+  const invokeProviderWithCache = async (
+    system: string,
+    cachedContext: string,
     prompt: string,
     signal: AbortSignal,
     providerStreamID: string | undefined,
-    system?: string,
+  ): Promise<string | undefined | 'method_not_found'> => {
+    try {
+      const result = (await providerGeneration.textWithCache(
+        {
+          model: providerModel,
+          system,
+          cachedContext,
+          prompt,
+          ...(providerStreamID ? { streamID: providerStreamID } : {}),
+        },
+        { signal },
+      )) as { text: string; error?: string }
+      return unwrapProviderResult(result)
+    } catch (error) {
+      if (isRpcUnavailable(error)) return undefined
+      if (isRpcMethodNotFound(error)) return 'method_not_found'
+      throw error
+    }
+  }
+  const callProvider = async (
+    built: GenerationPrompt,
+    signal: AbortSignal,
+    providerStreamID: string | undefined,
   ): Promise<string | undefined> => {
+    const { system, cachedContext, prompt } = built
     if (!system) return invokeProviderText(prompt, signal, providerStreamID)
+    if (cachedContext && providerSupportsCache) {
+      const result = await invokeProviderWithCache(
+        system,
+        cachedContext,
+        prompt,
+        signal,
+        providerStreamID,
+      )
+      if (result !== 'method_not_found') return result
+      providerSupportsCache = false
+    }
+    const userPrompt = cachedContext ? `${cachedContext}\n${prompt}` : prompt
     if (providerSupportsSystem) {
-      const result = await invokeProviderWithSystem(system, prompt, signal, providerStreamID)
+      const result = await invokeProviderWithSystem(system, userPrompt, signal, providerStreamID)
       if (result !== 'method_not_found') return result
       providerSupportsSystem = false
     }
-    return invokeProviderText(`${system}\n${prompt}`, signal, providerStreamID)
+    return invokeProviderText(`${system}\n${userPrompt}`, signal, providerStreamID)
   }
   const generate = async (
     input: SuggestInput,
@@ -628,7 +777,7 @@ export async function registerAutocomplete(
     signal: AbortSignal,
     stream?: { readonly input: SuggestInput; readonly clientStreamID: string },
   ) => {
-    const { system, prompt } = buildGenerationPrompt(input, examplesList)
+    const built = buildGenerationPrompt(input, examplesList)
     const providerStreamID = stream ? randomUUID() : undefined
     if (providerStreamID && stream) {
       streams.set(providerStreamID, {
@@ -639,12 +788,14 @@ export async function registerAutocomplete(
       })
     }
     try {
-      const text = await callProvider(prompt, signal, providerStreamID, system)
+      const text = await callProvider(built, signal, providerStreamID)
       if (text !== undefined) return text
     } finally {
       if (providerStreamID) streams.delete(providerStreamID)
     }
-    const combined = system ? `${system}\n${prompt}` : prompt
+    const combined = [built.system, built.cachedContext, built.prompt]
+      .filter((part): part is string => !!part)
+      .join('\n')
     return (await context.generate.text({ model: selected, prompt: combined }, { signal })).text
   }
   await context.model.list()
@@ -700,10 +851,21 @@ export async function registerAutocomplete(
       ...(notice ? { notice } : {}),
     }
   }
+  const presenceBySession = new Map<string, SetPresenceInput['presence']>()
   const registration = await context.rpc.register(Autocomplete, {
     prepare: async () => {
       void prepare()
+      for (const [sessionID, presence] of presenceBySession) {
+        void registration.events?.emit('presence', { sessionID, presence }).catch(() => undefined)
+      }
       return { enabled: true }
+    },
+    setPresence: async (value) => {
+      const { sessionID, presence } = value as SetPresenceInput
+      if (presence === 'unknown') presenceBySession.delete(sessionID)
+      else presenceBySession.set(sessionID, presence)
+      void registration.events?.emit('presence', { sessionID, presence }).catch(() => undefined)
+      return { ok: true }
     },
     warmExamples: async (value, call) => {
       const args = value as WarmExamplesInput

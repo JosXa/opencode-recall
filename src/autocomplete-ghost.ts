@@ -5,9 +5,13 @@ import {
   Renderable,
   type RenderableOptions,
   type RenderContext,
+  RGBA,
+  StyledText,
+  stringToStyledText,
   type TextareaRenderable,
   TextBuffer,
   TextBufferView,
+  type TextChunk,
   Yoga,
 } from '@opentui/core'
 
@@ -25,8 +29,23 @@ function heightInput(constraint: HeightConstraint) {
   return undefined
 }
 
+function coloredChunk(text: string, fg: RGBA): TextChunk {
+  const base = stringToStyledText(text).chunks[0]
+  return { ...base, text, fg } as TextChunk
+}
+
+export function mixGhostColor(muted: RGBA, base: RGBA, ratio = 0.38): RGBA {
+  return RGBA.fromValues(
+    muted.r + (base.r - muted.r) * ratio,
+    muted.g + (base.g - muted.g) * ratio,
+    muted.b + (base.b - muted.b) * ratio,
+    muted.a,
+  )
+}
+
 export interface AutocompleteGhostOptions extends RenderableOptions<AutocompleteGhost> {
   fg: ColorInput
+  primaryFg?: ColorInput
 }
 
 /** Native wrapping keeps terminal columns, wide glyphs, and word boundaries consistent. */
@@ -34,18 +53,23 @@ export class AutocompleteGhost extends Renderable {
   readonly #text: TextBuffer
   readonly #firstRow: TextBufferView
   readonly #nextRows: TextBufferView
+  readonly #fg: RGBA
+  readonly #primaryFg: RGBA
   #content = ''
+  #splitAt = -1
   #firstLineOffset = 0
   #scrolled = false
   #space: { editor: TextareaRenderable; minimum: HeightConstraint; reserved: number } | undefined
 
-  constructor(ctx: RenderContext, { fg, ...options }: AutocompleteGhostOptions) {
+  constructor(ctx: RenderContext, { fg, primaryFg, ...options }: AutocompleteGhostOptions) {
     super(ctx, options)
     this.#text = TextBuffer.create(ctx.widthMethod, ctx.nativeScene)
     this.#firstRow = TextBufferView.create(this.#text)
     this.#nextRows = TextBufferView.create(this.#text)
     for (const view of this.#views) view.setWrapMode('word')
-    this.#text.setDefaultFg(parseColor(fg))
+    this.#fg = parseColor(fg)
+    this.#primaryFg = primaryFg === undefined ? this.#fg : parseColor(primaryFg)
+    this.#text.setDefaultFg(this.#fg)
   }
 
   get #views() {
@@ -97,7 +121,25 @@ export class AutocompleteGhost extends Renderable {
     space.editor.requestRender()
   }
 
-  update(editor: TextareaRenderable, suffix: string, caretVisible = false) {
+  #setContent(content: string, splitAt: number) {
+    if (content === this.#content && splitAt === this.#splitAt) return
+    this.#content = content
+    this.#splitAt = splitAt
+    if (splitAt <= 0 || this.#primaryFg === this.#fg) {
+      this.#text.setText(content)
+      return
+    }
+    const chunks =
+      splitAt >= content.length
+        ? [coloredChunk(content, this.#primaryFg)]
+        : [
+            coloredChunk(content.slice(0, splitAt), this.#primaryFg),
+            coloredChunk(content.slice(splitAt), this.#fg),
+          ]
+    this.#text.setStyledText(new StyledText(chunks))
+  }
+
+  update(editor: TextareaRenderable, suffix: string, caretVisible = false, primaryLength = 0) {
     if (this.#space?.editor !== editor) this.#restore()
     const start = origin(editor)
     const width = Math.max(1, editor.width)
@@ -106,11 +148,10 @@ export class AutocompleteGhost extends Renderable {
     this.left = editor.x - (this.parent?.x ?? 0)
     this.width = width
     // Reserve a cell only for a visible dot on this row, never for an idle caret.
-    const content = caretVisible && !start.extra && !suffix.startsWith(' ') ? ` ${suffix}` : suffix
-    if (content !== this.#content) {
-      this.#content = content
-      this.#text.setText(content)
-    }
+    const pad = caretVisible && !start.extra && !suffix.startsWith(' ') ? 1 : 0
+    const content = pad ? ` ${suffix}` : suffix
+    const splitAt = primaryLength > 0 ? Math.min(content.length, primaryLength + pad) : 0
+    this.#setContent(content, splitAt)
     if (start.column !== this.#firstLineOffset) {
       this.#firstLineOffset = start.column
       for (const view of this.#views) view.setFirstLineOffset(start.column)

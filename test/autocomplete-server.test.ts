@@ -15,6 +15,7 @@ import {
 } from '../src/autocomplete.js'
 import type {
   RefineInput,
+  SetPresenceInput,
   SuggestInput,
   SuggestOutput,
   WarmExamplesInput,
@@ -43,6 +44,7 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
         suggest: Handler
         refine: (input: RefineInput, call: Call) => Promise<SuggestOutput>
         warmExamples: (input: WarmExamplesInput, call: Call) => Promise<{ ready: boolean }>
+        setPresence: (input: SetPresenceInput, call: Call) => Promise<{ ok: boolean }>
         prepare: () => Promise<unknown>
       }
     | undefined
@@ -73,14 +75,17 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
   const dispose = vi.fn()
   const providerText = vi.fn(unavailable)
   const providerTextWithSystem = vi.fn(unavailable)
+  const providerTextWithCache = vi.fn(unavailable)
   const providerDeltaHandlers: Array<(event: { data: { streamID: string; delta: string } }) => void> = []
   const emittedDeltas: Array<{ streamID: string; text: string }> = []
+  const emittedPresence: Array<{ sessionID: string; presence: string }> = []
   const rpcIDs: string[] = []
   const rpc = Object.assign((definition: { id: string }) => {
     rpcIDs.push(definition.id)
     return {
       text: providerText,
       textWithSystem: providerTextWithSystem,
+      textWithCache: providerTextWithCache,
       events: {
         on: (_name: string, handler: (event: { data: { streamID: string; delta: string } }) => void) => {
           providerDeltaHandlers.push(handler)
@@ -96,8 +101,10 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
     return {
       dispose,
       events: {
-        emit: async (_name: string, data: { streamID: string; text: string }) => {
-          emittedDeltas.push(data)
+        emit: async (name: string, data: Record<string, unknown>) => {
+          if (name === 'delta') emittedDeltas.push(data as { streamID: string; text: string })
+          if (name === 'presence')
+            emittedPresence.push(data as { sessionID: string; presence: string })
         },
       },
     }
@@ -118,8 +125,8 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
   const emitProviderDelta = (streamID: string, delta: string) => {
     for (const handler of providerDeltaHandlers) handler({ data: { streamID, delta } })
   }
-  return { ...handlers, generate, next, dispose, stop, model, requests, httpHook, providerText, providerTextWithSystem, rpcIDs,
-    emitProviderDelta, emittedDeltas, replay: () => transform(editor), formattingDispose, hookDispose }
+  return { ...handlers, generate, next, dispose, stop, model, requests, httpHook, providerText, providerTextWithSystem, providerTextWithCache, rpcIDs,
+    emitProviderDelta, emittedDeltas, emittedPresence, replay: () => transform(editor), formattingDispose, hookDispose }
 }
 const input: SuggestInput = { sessionID: 'ses_current', situation: 'Tests pass', text: 'run ', mode: 'typing' }
 const call = (signal = new AbortController().signal) => ({
@@ -207,8 +214,15 @@ test('a configured variant carries into the schema variant', async () => {
       id: autocompleteVariant, settings: { reasoningEffort: 'low' }, body: { text: { format: autocompleteFormat } },
     })
     await h.suggest(input, call())
-    expect(h.providerTextWithSystem).toHaveBeenCalledWith(
-      { model: { id: 'gpt-6-luna-fast', variant: 'low' }, prompt: expect.any(String), system: expect.any(String) }, expect.anything())
+    expect(h.providerTextWithCache).toHaveBeenCalledWith(
+      {
+        model: { id: 'gpt-6-luna-fast', variant: 'low' },
+        system: expect.any(String),
+        cachedContext: expect.stringContaining('Tests pass'),
+        prompt: expect.any(String),
+      },
+      expect.anything(),
+    )
     expect(h.generate.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
       model: { providerID: 'openai', id: 'gpt-6-luna-fast', variant: autocompleteVariant },
     }))
@@ -219,7 +233,7 @@ test('a provider generation RPC replaces stateless generation and streams deltas
   const h = await harness('@opencode/ai/providers/anthropic', { autocompleteModel: 'claude/sonnet-5.5#low' })
   try {
     expect(h.rpcIDs).toEqual(['josxa.generate.claude'])
-    h.providerTextWithSystem.mockImplementationOnce(async (request?: { streamID?: string }) => {
+    h.providerTextWithCache.mockImplementationOnce(async (request?: { streamID?: string }) => {
       if (request?.streamID) {
         h.emitProviderDelta(request.streamID, '{"continuation":"the ')
         h.emitProviderDelta(request.streamID, 'tests"}')
@@ -234,30 +248,36 @@ test('a provider generation RPC replaces stateless generation and streams deltas
       { streamID: 'client_1', text: 'run the' },
       { streamID: 'client_1', text: 'run the tests' },
     ])
-    expect(h.providerTextWithSystem).toHaveBeenCalledWith(
+    expect(h.providerTextWithCache).toHaveBeenCalledWith(
       {
         model: { id: 'sonnet-5.5', variant: 'low' },
-        prompt: expect.stringContaining('run '),
         system: expect.any(String),
+        cachedContext: expect.stringContaining('Tests pass'),
+        prompt: expect.stringContaining('run '),
         streamID: expect.any(String),
       },
       expect.anything(),
     )
-    h.providerTextWithSystem.mockResolvedValueOnce({ text: '', error: 'Claude 429: rate limited' })
+    h.providerTextWithCache.mockResolvedValueOnce({ text: '', error: 'Claude 429: rate limited' })
     expect(await h.suggest(input, call())).toEqual({ type: 'generation', message: 'Claude 429: rate limited', data: null })
     expect(h.generate).not.toHaveBeenCalled()
   } finally { await h.stop() }
 })
 
-test('older provider RPC lacking textWithSystem falls back to combined prompt on text', async () => {
+test('older provider RPC lacking textWithCache and textWithSystem falls back cleanly', async () => {
   const h = await harness('@opencode/ai/providers/anthropic', { autocompleteModel: 'claude/sonnet-5.5#none' })
   try {
+    h.providerTextWithCache.mockRejectedValueOnce({
+      type: 'rpc.method_not_found',
+      message: 'Unknown RPC method: josxa.generate.claude.textWithCache',
+    })
     h.providerTextWithSystem.mockRejectedValueOnce({
       type: 'rpc.method_not_found',
       message: 'Unknown RPC method: josxa.generate.claude.textWithSystem',
     })
     h.providerText.mockResolvedValue({ text: '{"continuation":"the tests"}' })
     expect(await h.suggest(input, call())).toEqual({ text: 'run the tests', refined: true })
+    expect(h.providerTextWithCache).toHaveBeenCalledTimes(1)
     expect(h.providerTextWithSystem).toHaveBeenCalledTimes(1)
     expect(h.providerText).toHaveBeenCalledWith(
       {
@@ -267,9 +287,62 @@ test('older provider RPC lacking textWithSystem falls back to combined prompt on
       expect.anything(),
     )
     expect(await h.suggest(input, call())).toEqual({ text: 'run the tests', refined: true })
+    expect(h.providerTextWithCache).toHaveBeenCalledTimes(1)
     expect(h.providerTextWithSystem).toHaveBeenCalledTimes(1)
     expect(h.providerText).toHaveBeenCalledTimes(2)
   } finally { await h.stop() }
+})
+
+test('setPresence broadcasts presence updates and replays them on prepare', async () => {
+  const h = await harness()
+  try {
+    expect(await h.setPresence({ sessionID: 'ses_current', presence: 'visible' }, call())).toEqual({
+      ok: true,
+    })
+    expect(h.emittedPresence).toEqual([{ sessionID: 'ses_current', presence: 'visible' }])
+    await h.prepare()
+    expect(h.emittedPresence).toEqual([
+      { sessionID: 'ses_current', presence: 'visible' },
+      { sessionID: 'ses_current', presence: 'visible' },
+    ])
+  } finally {
+    await h.stop()
+  }
+})
+
+test('empty-draft warmExamples caches situation matches so the first keystroke skips situation lookup', async () => {
+  const h = await harness()
+  try {
+    const longSituation = 'All unit tests passed and biome check reported zero warnings.'
+    vi.mocked(executeNodeWorker).mockReset()
+    vi.mocked(executeNodeWorker)
+      .mockResolvedValueOnce(JSON.stringify([{ prompt: 'situation-matched prompt' }]))
+      .mockResolvedValueOnce(JSON.stringify([{ prompt: 'prefix-matched prompt' }]))
+    expect(
+      await h.warmExamples({ sessionID: 'ses_current', text: '', situation: longSituation }, call()),
+    ).toEqual({ ready: true })
+    expect(executeNodeWorker).toHaveBeenNthCalledWith(
+      1,
+      '/fixture',
+      {
+        kind: 'prompt-examples',
+        args: { prefix: '', situation: longSituation },
+        context: { sessionID: 'ses_current' },
+      },
+      expect.any(AbortSignal),
+    )
+    await h.suggest({ ...input, situation: longSituation }, call())
+    expect(executeNodeWorker).toHaveBeenNthCalledWith(
+      2,
+      '/fixture',
+      { kind: 'prompt-examples', args: { prefix: 'run' }, context: { sessionID: 'ses_current' } },
+      expect.any(AbortSignal),
+    )
+    expect(h.generate.mock.calls[0]?.[0].prompt).toContain('prefix-matched prompt')
+    expect(h.generate.mock.calls[0]?.[0].prompt).toContain('situation-matched prompt')
+  } finally {
+    await h.stop()
+  }
 })
 
 test('generation failures reach the client as typed errors with the provider message', async () => {
@@ -415,9 +488,9 @@ test('readRepoAgentsMd handles worktree .git files, excludes symlinked global co
 
     const h = await harness('@opencode/ai/providers/anthropic', { autocompleteModel: 'claude/sonnet-5.5#none' })
     try {
-      h.providerTextWithSystem.mockResolvedValueOnce({ text: '{"continuation":"ai:check"}' })
+      h.providerTextWithCache.mockResolvedValueOnce({ text: '{"continuation":"ai:check"}' })
       await h.suggest({ ...input, directory: nested }, call())
-      expect(h.providerTextWithSystem).toHaveBeenCalledWith(
+      expect(h.providerTextWithCache).toHaveBeenCalledWith(
         expect.objectContaining({ system: expect.stringContaining('Subpackage rule.') }),
         expect.anything(),
       )
