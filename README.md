@@ -131,9 +131,13 @@ Autocomplete is off by default. Turn it on in the server plugin registration
 
 Typing suggestions use OpenCode's stateless generation by default, or go through a
 provider plugin's `josxa.generate.<provider>` RPC when one is registered (streaming
-`delta` events live into the prompt and caching the static system prefix plus the
-current repository's `AGENTS.md` files up to `.git`, never global `AGENTS.md`, when
-supported).
+`delta` events live into the prompt and caching both the static system prefix with the
+current repository's `AGENTS.md` files up to `.git`—never global `AGENTS.md`—and the
+stable turn context across pauses). Other plugins can also report pane presence via
+`josxa.recall.autocomplete/setPresence` (`focused`, `visible`, `background`, `unknown`)
+so Recall skips idle pre-warming and empty-prompt `next` calls while backgrounded,
+pre-warms situation history when visible, and fires `next` on focus; when no presence
+plugin reports, Recall behaves as always active.
 
 Also register the same package in the TUI configuration (`cli.json`) so the
 prompt can show suggestions. The TUI follows the connected server: while the
@@ -141,11 +145,12 @@ server leaves autocomplete off, or does not load Recall at all, the TUI shows
 nothing and starts no model requests. Restart the server after changing these
 settings.
 
-The preview shows up to three sentences. After a heading or in a list, Recall can
-suggest up to three items instead. Press **Right** to accept up to the model's
-nearest fork boundary (where a new idea or clause begins), falling back to one
-sentence or one list item including its line break and marker. Press **Escape** to
-dismiss the rest.
+The preview shows up to three sentences, with the next **Right**-arrow fragment shaded
+brighter than the rest of the preview so the stopping point is visible at a glance.
+After a heading or in a list, Recall can suggest up to three items instead. Press
+**Right** to accept up to the model's nearest fork boundary (where a new idea or clause
+begins), falling back to one sentence or one list item including its line break and
+marker. Press **Escape** to dismiss the rest.
 Short prose replies start one background request before the first acceptance.
 Longer replies refill as you use the cached chunks.
 Adding, deleting, or replacing trailing spaces preserves the debounce deadline,

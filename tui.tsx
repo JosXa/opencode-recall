@@ -14,10 +14,11 @@ import {
   acceptKey,
   type PromptSnapshot,
 } from './src/autocomplete-controller.js'
-import { AutocompleteGhost } from './src/autocomplete-ghost.js'
+import { AutocompleteGhost, mixGhostColor } from './src/autocomplete-ghost.js'
 import { GenerationIndicator, generationGray } from './src/autocomplete-indicator.js'
 import {
   Autocomplete,
+  type AutocompletePresence,
   autocompleteErrorMessage,
   isRpcUnavailable,
   type SuggestOutput,
@@ -65,6 +66,7 @@ function buildPromptSnapshot(
   context: Plugin.Context,
   sessionID: string,
   editor: TextareaRenderable | undefined,
+  presence: AutocompletePresence = 'unknown',
 ): PromptSnapshot {
   const messages = sessionID ? (context.data.session.message.list(sessionID) ?? []) : []
   const reply = messages.findLast(
@@ -79,6 +81,8 @@ function buildPromptSnapshot(
   const directory = context.data.location.default()?.directory ?? ''
   const text = editor?.plainText ?? ''
   const idle = !sessionID || context.data.session.status(sessionID) === 'idle'
+  const turnIdle = latest?.type === 'assistant' && idle
+  const nextAllowed = turnIdle && (presence === 'unknown' || presence === 'focused')
   return {
     scope: `${sessionID}:${reply?.id ?? 'home'}`,
     sessionID,
@@ -88,7 +92,9 @@ function buildPromptSnapshot(
     ...(directory ? { directory } : {}),
     text,
     mode: text ? 'typing' : 'next',
-    eligible: eligible(editor, text, latest?.type === 'assistant' && idle),
+    presence,
+    idle: turnIdle,
+    eligible: eligible(editor, text, nextAllowed),
   }
 }
 
@@ -169,6 +175,7 @@ function mountAutocomplete(context: Plugin.Context) {
         height: 1,
         visible: false,
         fg: context.theme.text.muted,
+        primaryFg: mixGhostColor(context.theme.text.muted, context.theme.text.base),
         zIndex: 50,
       })
       const caret = new AutocompleteCaret(context.renderer, {
@@ -234,6 +241,7 @@ function mountAutocomplete(context: Plugin.Context) {
           warmExamples: async (input, signal) => rpc.warmExamples(input, { signal }),
         },
       )
+      const sessionPresence = new Map<string, AutocompletePresence>()
       const stopStream = rpc.events?.on('delta', (event) => {
         const data = event.data as { streamID?: string; text?: string; forks?: number[] }
         if (typeof data.streamID === 'string' && typeof data.text === 'string') {
@@ -244,8 +252,21 @@ function mountAutocomplete(context: Plugin.Context) {
           )
         }
       })
-      const snapshot = (editor: TextareaRenderable | undefined): PromptSnapshot =>
-        buildPromptSnapshot(context, footer.sessionID ?? '', editor)
+      const stopPresence = rpc.events?.on('presence', (event) => {
+        const data = event.data as { sessionID?: string; presence?: AutocompletePresence }
+        if (typeof data.sessionID !== 'string' || !data.presence) return
+        sessionPresence.set(data.sessionID, data.presence)
+        if (data.sessionID === footer.sessionID) sync()
+      })
+      const snapshot = (editor: TextareaRenderable | undefined): PromptSnapshot => {
+        const sessionID = footer.sessionID ?? ''
+        return buildPromptSnapshot(
+          context,
+          sessionID,
+          editor,
+          sessionPresence.get(sessionID) ?? 'unknown',
+        )
+      }
       const syncPlaceholder = (editor: TextareaRenderable | undefined, content: string) => {
         const text = editor?.plainText ?? ''
         // The placeholder must be removed rather than painted over, including
@@ -267,7 +288,7 @@ function mountAutocomplete(context: Plugin.Context) {
         color(hint)
         caret.update(editor, hint && !!anchor)
         if (!(editor && suffix && anchor)) return ghost.hide()
-        ghost.update(editor, suffix, hint)
+        ghost.update(editor, suffix, hint, controller.fragment.length)
       }
       const keypress = (event: KeyEvent) => {
         const editor = active()
@@ -304,6 +325,7 @@ function mountAutocomplete(context: Plugin.Context) {
       onCleanup(() => {
         clearInterval(timer)
         stopStream?.()
+        stopPresence?.()
         context.renderer.keyInput.removeListener('keypress', keypress)
         controller.dispose()
         ghost.destroy()

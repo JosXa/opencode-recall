@@ -45,6 +45,13 @@ export interface RefineInput extends SuggestInput {
   readonly cachedSuggestion?: boolean
 }
 
+export type AutocompletePresence = 'focused' | 'visible' | 'background' | 'unknown'
+
+export interface SetPresenceInput {
+  readonly sessionID: string
+  readonly presence: AutocompletePresence
+}
+
 export interface WarmExamplesInput {
   readonly sessionID: string
   readonly text: string
@@ -96,6 +103,17 @@ export const Autocomplete = Rpc.define({
         required: ['streamID', 'text'],
       },
     },
+    presence: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          sessionID: { type: 'string' },
+          presence: { type: 'string', enum: ['focused', 'visible', 'background', 'unknown'] },
+        },
+        required: ['sessionID', 'presence'],
+      },
+    },
   },
   methods: {
     prepare: {
@@ -105,6 +123,23 @@ export const Autocomplete = Rpc.define({
         additionalProperties: false,
         properties: { enabled: { type: 'boolean' } },
         required: ['enabled'],
+      },
+    },
+    setPresence: {
+      input: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          sessionID: { type: 'string' },
+          presence: { type: 'string', enum: ['focused', 'visible', 'background', 'unknown'] },
+        },
+        required: ['sessionID', 'presence'],
+      },
+      output: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { ok: { type: 'boolean' } },
+        required: ['ok'],
       },
     },
     warmExamples: {
@@ -191,6 +226,29 @@ export const ProviderGeneration = (providerID: string) =>
             streamID: { type: 'string' },
           },
           required: ['model', 'system', 'prompt'],
+        },
+        output: {
+          type: 'object',
+          properties: { text: { type: 'string' }, error: { type: 'string' } },
+          required: ['text'],
+        },
+      },
+      textWithCache: {
+        input: {
+          type: 'object',
+          properties: {
+            model: {
+              type: 'object',
+              properties: { id: { type: 'string' }, variant: { type: 'string' } },
+              required: ['id'],
+            },
+            system: { type: 'string' },
+            cachedContext: { type: 'string' },
+            prompt: { type: 'string' },
+            maxTokens: { type: 'number' },
+            streamID: { type: 'string' },
+          },
+          required: ['model', 'system', 'cachedContext', 'prompt'],
         },
         output: {
           type: 'object',

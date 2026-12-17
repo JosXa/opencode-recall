@@ -1,6 +1,7 @@
 import type { KeyEvent } from '@opentui/core'
 import { inListItem } from './autocomplete-list.js'
 import {
+  type AutocompletePresence,
   autocompleteErrorMessage,
   type RefineInput,
   type SuggestInput,
@@ -20,6 +21,8 @@ export function acceptKey(
 export interface PromptSnapshot extends SuggestInput {
   readonly scope: string
   readonly eligible: boolean
+  readonly presence?: AutocompletePresence
+  readonly idle?: boolean
 }
 
 type Request = (input: SuggestInput, signal: AbortSignal) => Promise<SuggestOutput>
@@ -63,6 +66,22 @@ function separatingSpace(text: string, prefix: string): boolean {
 function trimTrailingPunctEnd(text: string, minEnd: number, end: number): number {
   const punct = trailingClausePunct.exec(text.slice(minEnd, end))
   return punct && end - punct[0].length > minEnd ? end - punct[0].length : end
+}
+
+function sameSnapshot(previous: PromptSnapshot | undefined, state: PromptSnapshot): boolean {
+  return (
+    sameContext(previous, state) &&
+    samePresence(previous, state) &&
+    previous?.text === state.text &&
+    previous.mode === state.mode
+  )
+}
+
+function samePresence(previous: PromptSnapshot | undefined, state: PromptSnapshot): boolean {
+  return (
+    (previous?.presence ?? 'unknown') === (state.presence ?? 'unknown') &&
+    previous?.idle === state.idle
+  )
 }
 
 function sameContext(previous: PromptSnapshot | undefined, state: PromptSnapshot): boolean {
@@ -153,6 +172,7 @@ export class AutocompleteController {
   #warmController: AbortController | undefined
   #lastWarmedSession: string | undefined
   #lastWarmedPrefix: string | undefined
+  #lastWarmedSituationKey: string | undefined
   #lastWarmedAt = 0
   #refinement: AbortController | undefined
   #timer: ReturnType<typeof setTimeout> | undefined
@@ -254,11 +274,15 @@ export class AutocompleteController {
     return text.slice(state.text.length)
   }
 
+  #warmForState(state: PromptSnapshot): void {
+    if (state.mode === 'next') this.#maybeWarmIdle(state)
+    else this.#maybeWarm(state)
+  }
+
   public update(state: PromptSnapshot): void {
     const previous = this.#snapshot
-    const contextMatches = sameContext(previous, state)
-    if (contextMatches && previous?.text === state.text && previous.mode === state.mode) return
-    if (this.#carrySpaces(previous, state)) {
+    if (sameSnapshot(previous, state)) return
+    if (samePresence(previous, state) && this.#carrySpaces(previous, state)) {
       this.#maybeWarm(state)
       return
     }
@@ -269,10 +293,11 @@ export class AutocompleteController {
       this.#cancelPrefetch()
     this.#error = undefined
     if (!state.eligible) {
+      this.#maybeWarmIdle(state)
       this.#changed()
       return
     }
-    this.#maybeWarm(state)
+    this.#warmForState(state)
     if (this.suffix || this.#prefetch?.text === state.text) {
       if (
         this.#candidate &&
@@ -321,6 +346,34 @@ export class AutocompleteController {
       return
     this.#candidate = { ...candidate, mode: current.mode }
     this.#changed()
+  }
+
+  #maybeWarmIdle(state: PromptSnapshot): void {
+    if (
+      !this.#warmExamples ||
+      state.mode !== 'next' ||
+      !state.sessionID ||
+      state.idle === false ||
+      state.presence === 'background'
+    )
+      return
+    const tail = state.situation.trim().slice(-256)
+    if (tail.length < 24) return
+    const key = `${state.sessionID}\0${tail}`
+    if (key === this.#lastWarmedSituationKey) return
+    this.#lastWarmedSituationKey = key
+    this.#warmController?.abort()
+    const controller = new AbortController()
+    this.#warmController = controller
+    void this.#warmExamples(
+      {
+        sessionID: state.sessionID,
+        text: '',
+        ...(state.directory ? { directory: state.directory } : {}),
+        situation: state.situation,
+      },
+      controller.signal,
+    ).catch(() => undefined)
   }
 
   #maybeWarm(state: PromptSnapshot): void {

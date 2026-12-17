@@ -270,3 +270,44 @@ test('fragment stops before intermediate periods and accepts punctuation with th
   expect(controller.fragment).toBe(' and push.')
   controller.dispose()
 })
+
+test('presence pauses idle pre-warming in background, pre-warms situation when visible, and fires next on focused', async () => {
+  vi.useFakeTimers()
+  const request = vi.fn(async () => ({ text: 'run the tests' }))
+  const warmExamples = vi.fn(async () => ({ ready: true }))
+  const controller = new AutocompleteController(request, vi.fn(), 150, undefined, {
+    stream: true,
+    warmExamples,
+  })
+  const baseIdle = {
+    scope: 'ses_1:msg_2',
+    sessionID: 'ses_1',
+    situation: 'All tests pass and biome check reported zero warnings.',
+    previousUser: 'check status',
+    text: '',
+    mode: 'next' as const,
+    idle: true,
+  }
+  controller.update({ ...baseIdle, presence: 'background', eligible: false })
+  await vi.advanceTimersByTimeAsync(100)
+  expect(warmExamples).not.toHaveBeenCalled()
+  expect(request).not.toHaveBeenCalled()
+
+  controller.update({ ...baseIdle, presence: 'visible', eligible: false })
+  await vi.advanceTimersByTimeAsync(100)
+  expect(warmExamples).toHaveBeenCalledTimes(1)
+  expect(warmExamples).toHaveBeenCalledWith(
+    expect.objectContaining({ sessionID: 'ses_1', text: '', situation: baseIdle.situation }),
+    expect.any(AbortSignal),
+  )
+  expect(request).not.toHaveBeenCalled()
+
+  controller.update({ ...baseIdle, presence: 'focused', eligible: true })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(warmExamples).toHaveBeenCalledTimes(1)
+  expect(request).toHaveBeenCalledWith(
+    expect.objectContaining({ sessionID: 'ses_1', mode: 'next' }),
+    expect.any(AbortSignal),
+  )
+  controller.dispose()
+})
