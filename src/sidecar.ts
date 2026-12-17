@@ -442,17 +442,22 @@ export class RecallSidecarIndex {
       return []
     }
 
-    const terms = tokenizeQuery(query)
-    this.#db.scalar('recall_keyword_boost', (text) =>
-      terms.length === 0 ? 0 : (matchedTermCount(text, terms) / terms.length) * MAX_KEYWORD_BOOST,
-    )
+    const useBoost = options.keywordBoost !== false
+    if (useBoost) {
+      const terms = tokenizeQuery(query)
+      this.#db.scalar('recall_keyword_boost', (text) =>
+        terms.length === 0 ? 0 : (matchedTermCount(text, terms) / terms.length) * MAX_KEYWORD_BOOST,
+      )
+    }
+    const scoreExpr = useBoost
+      ? 'coalesce(1 - vec_distance_cosine(embedding, ?), 0) + recall_keyword_boost(text)'
+      : 'coalesce(1 - vec_distance_cosine(embedding, ?), 0)'
     const filter = chunkFilter(this.#db, options, model, queryEmbedding.length)
     return this.#db
       .query<SearchRow>(`
         with candidates as materialized (
           select rowid,
-            coalesce(1 - vec_distance_cosine(embedding, ?), 0)
-              + recall_keyword_boost(text) as score,
+            ${scoreExpr} as score,
             time_created
           from chunk
           where ${filter.sql}

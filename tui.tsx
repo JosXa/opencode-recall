@@ -170,8 +170,18 @@ function mountAutocomplete(context: Plugin.Context) {
           }
         },
         150,
-        async (input, signal) => (await rpc.refine(input, { signal })) as SuggestOutput,
+        undefined,
+        {
+          stream: true,
+          warmExamples: async (input, signal) => rpc.warmExamples(input, { signal }),
+        },
       )
+      const stopStream = rpc.events?.on('delta', (event) => {
+        const data = event.data as { streamID?: string; text?: string }
+        if (typeof data.streamID === 'string' && typeof data.text === 'string') {
+          controller.stream(data.streamID, data.text)
+        }
+      })
       const snapshot = (editor: TextareaRenderable | undefined): PromptSnapshot => {
         const sessionID = footer.sessionID ?? ''
         const messages = sessionID ? (context.data.session.message.list(sessionID) ?? []) : []
@@ -260,6 +270,7 @@ function mountAutocomplete(context: Plugin.Context) {
       onMount(() => context.renderer.keyInput.prependListener('keypress', keypress))
       onCleanup(() => {
         clearInterval(timer)
+        stopStream?.()
         context.renderer.keyInput.removeListener('keypress', keypress)
         controller.dispose()
         ghost.destroy()
