@@ -245,3 +245,28 @@ test('fragment stops at model-emitted fork boundaries before full sentence end a
   expect(controller.fragment).toBe(', commit and push.')
   controller.dispose()
 })
+
+test('fragment stops before intermediate periods and accepts punctuation with the following fragment', async () => {
+  vi.useFakeTimers()
+  const pending = Promise.withResolvers<SuggestOutput>()
+  const request = vi.fn((_input: SuggestInput, _signal: AbortSignal) => pending.promise)
+  const controller = new AutocompleteController(request, vi.fn(), 150, undefined, { stream: true })
+  controller.update(state('Check '))
+  await vi.advanceTimersByTimeAsync(150)
+  pending.resolve({
+    text: 'Check the tests. Add a regression test for streaming. Then commit and push.',
+    forks: [38, 65],
+    refined: true,
+  })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(controller.fragment).toBe('the tests')
+  controller.accepted('Check the tests')
+  expect(controller.fragment).toBe('. Add a regression test')
+  controller.accepted('Check the tests. Add a regression test')
+  expect(controller.fragment).toBe(' for streaming')
+  controller.accepted('Check the tests. Add a regression test for streaming')
+  expect(controller.fragment).toBe('. Then commit')
+  controller.accepted('Check the tests. Add a regression test for streaming. Then commit')
+  expect(controller.fragment).toBe(' and push.')
+  controller.dispose()
+})

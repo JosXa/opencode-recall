@@ -68,6 +68,7 @@ export const FORK_MARKER = '¦'
 const SURROUNDED_FORK = / +¦ +/gu
 const TRAILING_FORK = /(?:\s*¦\s*)+$/u
 const LEADING_FORK = /^(?:\s*¦\s*)+/u
+const TRAILING_CLAUSE_PUNCT = /[,;.!?]+$/u
 
 export function parseForks(raw: string): {
   readonly text: string
@@ -81,7 +82,9 @@ export function parseForks(raw: string): {
   const forks: number[] = []
   for (const ch of normalized) {
     if (ch === FORK_MARKER) {
-      if (text.length > 0 && forks.at(-1) !== text.length) forks.push(text.length)
+      const punct = TRAILING_CLAUSE_PUNCT.exec(text)
+      const position = punct ? text.length - punct[0].length : text.length
+      if (position > 0 && forks.at(-1) !== position) forks.push(position)
       continue
     }
     text += ch
@@ -108,7 +111,7 @@ export function suggestionPrompt(input: SuggestInput, examples: readonly PromptE
     'Aim for about 40 words total, 72 maximum. In prose, use two to three short sentences for a review, explanation or implementation request.',
     ...(input.mode === 'typing'
       ? [
-          `In prose continuations, liberally insert the fork marker ${FORK_MARKER} at EVERY point where the user might reasonably steer differently — before conjunctions, prepositional phrases, modifiers, targets, conditions, or follow-up actions (typically every 3 to 6 words). Place ${FORK_MARKER} directly before the space or punctuation that starts the next fragment, with no extra spaces around ${FORK_MARKER}, and never at the start, end, or in list items. Examples: " the tests${FORK_MARKER} in opencode-recall${FORK_MARKER} and if they pass${FORK_MARKER}, commit${FORK_MARKER} and push${FORK_MARKER} to main." or " why the deploy${FORK_MARKER} to staging${FORK_MARKER} is failing${FORK_MARKER} after the last merge${FORK_MARKER} and check the pod logs."`,
+          `In prose continuations, liberally insert the fork marker ${FORK_MARKER} at EVERY point where the user might reasonably steer differently — before conjunctions, prepositional phrases, modifiers, targets, conditions, commas, or new sentences (typically every 3 to 6 words). Always place ${FORK_MARKER} directly BEFORE the space, comma, or period that starts the next fragment (never after ',' or '.'), with no extra spaces around ${FORK_MARKER}, and never at the start, end, or in list items. Examples: " the tests${FORK_MARKER} in opencode-recall${FORK_MARKER}, then commit${FORK_MARKER} and push${FORK_MARKER} to main${FORK_MARKER}. Add a regression test${FORK_MARKER} for streaming." or " why the deploy${FORK_MARKER} to staging${FORK_MARKER} is failing${FORK_MARKER} after the last merge."`,
         ]
       : []),
     input.mode === 'typing'
