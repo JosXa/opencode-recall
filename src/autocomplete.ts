@@ -117,8 +117,9 @@ export function suggestionPrompt(input: SuggestInput, examples: readonly PromptE
     input.mode === 'typing'
       ? 'For a standalone acknowledgement such as "Thanks", return an empty continuation. A new request needs evidence in the draft.'
       : 'Choose the next action from the completed conversation, including the user’s earlier requests and the assistant’s result.',
-    'Add only details supported by the draft and context; stop when further text would be speculative, redundant or a new commitment.',
-    'Example: draft "Please review" may continue " the changes for bugs. Pay particular attention to cancellation and stale results. Explain any issues before changing the code." when that focus is supported by the conversation.',
+    'Suggest decisive, autonomous continuations that commit to concrete actions. Avoid confirmation-seeking or check-in phrases such as "check with me", "let me know if", "ask before", or "before changing the code" unless the draft itself explicitly asks for a pause or review first.',
+    'Add only details supported by the draft and context; stop when further text would be speculative or redundant.',
+    `Example: draft "Please review" may continue " the changes${FORK_MARKER} for bugs${FORK_MARKER}, especially cancellation${FORK_MARKER} and stale results${FORK_MARKER}. Fix anything broken${FORK_MARKER} and run the tests." when that focus is supported by the conversation.`,
     ...(input.mode === 'typing'
       ? [
           'If the draft asks a question, finish a coherent question the human could ask. Do not turn assistant prose into a declarative fragment.',
