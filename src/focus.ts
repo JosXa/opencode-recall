@@ -163,9 +163,10 @@ export function selectScanned(
 }
 
 export function bestSegments(result: FocusResult, settings: FocusSettings): ScoredSegment[] {
+  const total = Math.max(1, result.segments)
   return [...result.scored]
     .filter((segment) => segment.evidence >= settings.minScore)
-    .sort((left, right) => rank(right) - rank(left) || left.id - right.id)
+    .sort((left, right) => rank(right, total) - rank(left, total) || left.id - right.id)
     .slice(0, settings.segmentsPerSession)
     .sort((left, right) => left.id - right.id)
 }
@@ -218,7 +219,7 @@ export function expandSegments(
 
 export function renderSegment(segment: ScoredSegment, chars: number): string {
   return [
-    `  ▸ #${segment.startIndex}-#${segment.endIndex} p=${segment.evidence.toFixed(2)} final=${segment.final.toFixed(2)} ${segment.startCursor}`,
+    `  ▸ #${segment.startIndex}-#${segment.endIndex} p=${segment.evidence.toFixed(2)} ${segment.startCursor}`,
     clipText(segment.text, chars),
   ].join('\n')
 }
@@ -230,9 +231,10 @@ export function renderFocusedRead(
   outputChars: number,
 ): string {
   const { transcript } = result
+  const total = Math.max(1, result.segments)
   const ranked = [...result.scored]
     .filter((segment) => segment.evidence >= settings.minScore)
-    .sort((left, right) => rank(right) - rank(left))
+    .sort((left, right) => rank(right, total) - rank(left, total))
   const lines = [
     `## ${transcript.sid} · "${transcript.title ?? ''}" · ${transcript.directory} · ${transcript.totalMessages} msgs · scanned ${result.scored.length} of ${result.segments} segments, ${ranked.length} at p>=${settings.minScore}`,
   ]
@@ -249,7 +251,7 @@ export function renderFocusedRead(
   if (shown.length === 0) {
     lines.push('No segment matched. Nearest:')
     for (const segment of [...result.scored]
-      .sort((left, right) => rank(right) - rank(left))
+      .sort((left, right) => rank(right, total) - rank(left, total))
       .slice(0, 3))
       lines.push(
         `  #${segment.startIndex}-#${segment.endIndex} p=${segment.evidence.toFixed(2)} ${segment.startCursor}`,
@@ -280,18 +282,11 @@ async function scoreSegments(
         (segment, position) =>
           `<segment id="${labels[position]}" messages="${segment.startIndex}-${segment.endIndex}">\n${segment.text}\n</segment>`,
       ),
-      labels.flatMap((label) => [
-        {
-          type: 'predicate' as const,
-          name: label,
-          instructions: `Segment ${label} itself contains information that directly answers or supports at least one of: ${topic}`,
-        },
-        {
-          type: 'predicate' as const,
-          name: `${label}_final`,
-          instructions: `Segment ${label} states a final decision, conclusion, or result about: ${topic}`,
-        },
-      ]),
+      labels.map((label) => ({
+        type: 'predicate' as const,
+        name: label,
+        instructions: `Segment ${label} itself contains direct evidence, facts, commands, or conclusions answering: ${topic}`,
+      })),
     )
     if (answers === undefined) return []
     return window.map(
@@ -300,7 +295,7 @@ async function scoreSegments(
           segment.id,
           {
             evidence: answers.get(labels[position] ?? '') ?? 0,
-            final: answers.get(`${labels[position]}_final`) ?? 0,
+            final: 0,
           },
         ] as const,
     )
@@ -344,6 +339,7 @@ function splitText(text: string, limit: number): string[] {
   )
 }
 
-function rank(segment: SegmentScore): number {
-  return segment.evidence * (0.8 + 0.2 * segment.final)
+function rank(segment: ScoredSegment, totalSegments: number): number {
+  const recency = totalSegments <= 1 ? 1 : segment.id / (totalSegments - 1)
+  return segment.evidence * (0.95 + 0.05 * recency)
 }

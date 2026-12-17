@@ -102,6 +102,14 @@ export type HistoryWorkerRequest =
       readonly args: SourceOptions
     }
   | {
+      readonly kind: 'warm'
+      readonly args: SourceOptions
+    }
+  | {
+      readonly kind: 'warm-chunks'
+      readonly args: SourceOptions
+    }
+  | {
       readonly kind: 'session-digest'
       readonly args: SessionDigestWorkerArgs
     }

@@ -22,7 +22,7 @@ export interface FocusTranscript {
   readonly messages: readonly FocusMessage[]
 }
 
-const TOOL_INPUT_SHARE = 3
+const TOOL_INPUT_SHARE = 2
 
 export function readFocusTranscripts(
   sources: HistorySources,

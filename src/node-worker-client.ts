@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer'
-import { spawn, spawnSync } from 'node:child_process'
+import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
@@ -9,6 +9,7 @@ import type { HistoryWorkerRequest, HistoryWorkerResponse } from './worker-proto
 const MAX_WORKER_OUTPUT_BYTES = 10 * 1024 * 1024
 const ABORT_KILL_GRACE_MS = 500
 const DEFAULT_WORKER_TIMEOUT_MS = 120_000
+const PERSISTENT_IDLE_MS = 5 * 60_000
 
 interface WorkerCommand {
   readonly command: string
@@ -110,6 +111,266 @@ export function executeNodeWorker(
     })
     child.stdin.end(JSON.stringify(request))
   })
+}
+
+interface PendingJob {
+  readonly request: HistoryWorkerRequest
+  readonly signal: AbortSignal
+  readonly timeoutMs: number | false
+  readonly resolve: (value: string) => void
+  readonly reject: (error: Error) => void
+}
+
+interface WorkerSlot {
+  readonly child: ChildProcess
+  busy: boolean
+  buffer: string
+  stderr: string
+  idleTimer: ReturnType<typeof setTimeout> | undefined
+  onLine: ((line: string) => void) | undefined
+  onExit: ((error: Error) => void) | undefined
+}
+
+export class PersistentWorkerPool {
+  readonly #workerDir: string
+  readonly #maxWorkers: number
+  readonly #slots = new Set<WorkerSlot>()
+  readonly #queue: PendingJob[] = []
+  #disposed = false
+
+  public constructor(workerDir: string, maxWorkers = 2) {
+    this.#workerDir = workerDir
+    this.#maxWorkers = Math.max(1, maxWorkers)
+  }
+
+  public execute(
+    request: HistoryWorkerRequest,
+    signal: AbortSignal,
+    timeoutMs: number | false = DEFAULT_WORKER_TIMEOUT_MS,
+  ): Promise<string> {
+    if (this.#disposed || signal.aborted) {
+      return Promise.reject(new Error('opencode-recall Node worker was aborted'))
+    }
+    return new Promise((resolve, reject) => {
+      const job: PendingJob = { request, signal, timeoutMs, resolve, reject }
+      const slot = this.#acquireSlot()
+      if (slot !== undefined) {
+        this.#dispatch(slot, job)
+        return
+      }
+      const onAbort = () => {
+        const index = this.#queue.indexOf(job)
+        if (index >= 0) this.#queue.splice(index, 1)
+        reject(new Error('opencode-recall Node worker was aborted'))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      this.#queue.push({
+        ...job,
+        resolve: (value) => {
+          signal.removeEventListener('abort', onAbort)
+          resolve(value)
+        },
+        reject: (error) => {
+          signal.removeEventListener('abort', onAbort)
+          reject(error)
+        },
+      })
+    })
+  }
+
+  public dispose(): void {
+    this.#disposed = true
+    while (this.#queue.length > 0) {
+      this.#queue.shift()?.reject(new Error('opencode-recall Node worker was aborted'))
+    }
+    for (const slot of [...this.#slots]) {
+      this.#dropSlot(slot, new Error('opencode-recall Node worker was aborted'))
+    }
+  }
+
+  #acquireSlot(): WorkerSlot | undefined {
+    for (const slot of this.#slots) {
+      if (!slot.busy) {
+        if (slot.idleTimer !== undefined) {
+          clearTimeout(slot.idleTimer)
+          slot.idleTimer = undefined
+        }
+        slot.busy = true
+        return slot
+      }
+    }
+    if (this.#slots.size >= this.#maxWorkers) return undefined
+    const slot = this.#spawnSlot()
+    slot.busy = true
+    this.#slots.add(slot)
+    return slot
+  }
+
+  #spawnSlot(): WorkerSlot {
+    const worker = resolveWorkerCommand(this.#workerDir)
+    const child = spawn(worker.command, [...worker.args, '--persistent'], {
+      env: process.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+    })
+    child.unref()
+    const slot: WorkerSlot = {
+      child,
+      busy: false,
+      buffer: '',
+      stderr: '',
+      idleTimer: undefined,
+      onLine: undefined,
+      onExit: undefined,
+    }
+    child.stdout?.on('data', (chunk: Buffer) => {
+      slot.buffer += chunk.toString('utf-8')
+      if (Buffer.byteLength(slot.buffer, 'utf-8') > MAX_WORKER_OUTPUT_BYTES) {
+        this.#dropSlot(slot, new Error('opencode-recall Node worker exceeded stdout limit'))
+        return
+      }
+      const newline = slot.buffer.indexOf('\n')
+      if (newline < 0) return
+      const line = slot.buffer.slice(0, newline)
+      slot.buffer = slot.buffer.slice(newline + 1)
+      slot.onLine?.(line)
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (slot.stderr.length < 16_384) slot.stderr += chunk.toString('utf-8')
+    })
+    child.on('error', (error) => this.#dropSlot(slot, error))
+    child.on('close', (code) => {
+      const error = new Error(
+        nonEmpty(slot.stderr) ?? `opencode-recall persistent Node worker exited ${code}`,
+      )
+      this.#slots.delete(slot)
+      if (slot.idleTimer !== undefined) clearTimeout(slot.idleTimer)
+      const onExit = slot.onExit
+      slot.onExit = undefined
+      slot.onLine = undefined
+      onExit?.(error)
+      this.#drainQueue()
+    })
+    return slot
+  }
+
+  #dispatch(slot: WorkerSlot, job: PendingJob): void {
+    let settled = false
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    const cleanup = () => {
+      job.signal.removeEventListener('abort', onAbort)
+      if (deadline !== undefined) clearTimeout(deadline)
+      slot.onLine = undefined
+      slot.onExit = undefined
+    }
+    const finish = (outcome: { readonly value: string } | { readonly error: Error }) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if ('error' in outcome) {
+        job.reject(outcome.error)
+        return
+      }
+      job.resolve(outcome.value)
+    }
+    const onAbort = () => {
+      const error = new Error('opencode-recall Node worker was aborted')
+      this.#dropSlot(slot, error)
+      finish({ error })
+    }
+    if (job.timeoutMs !== false) {
+      deadline = setTimeout(() => {
+        const error = new Error(`opencode-recall Node worker timed out after ${job.timeoutMs} ms`)
+        this.#dropSlot(slot, error)
+        finish({ error })
+      }, job.timeoutMs)
+      deadline.unref()
+    }
+    job.signal.addEventListener('abort', onAbort, { once: true })
+    slot.onExit = (error) => finish({ error })
+    slot.onLine = (line) => {
+      const parsed = parseWorkerResponse(line)
+      slot.busy = false
+      if (parsed === undefined) {
+        const error = new Error(nonEmpty(slot.stderr) ?? 'Node worker returned invalid JSON')
+        this.#dropSlot(slot, error)
+        finish({ error })
+        return
+      }
+      if (parsed.ok) {
+        finish({ value: parsed.data })
+      } else {
+        finish({ error: new Error(parsed.error.message) })
+      }
+      this.#releaseSlot(slot)
+    }
+    slot.child.stdin?.write(`${JSON.stringify(job.request)}\n`)
+  }
+
+  #releaseSlot(slot: WorkerSlot): void {
+    if (!this.#slots.has(slot)) return
+    const next = this.#queue.shift()
+    if (next !== undefined) {
+      slot.busy = true
+      this.#dispatch(slot, next)
+      return
+    }
+    slot.idleTimer = setTimeout(() => {
+      if (!slot.busy) this.#closeGracefully(slot)
+    }, PERSISTENT_IDLE_MS)
+    slot.idleTimer.unref()
+  }
+
+  #drainQueue(): void {
+    while (this.#queue.length > 0 && !this.#disposed) {
+      const slot = this.#acquireSlot()
+      if (slot === undefined) return
+      const next = this.#queue.shift()
+      if (next === undefined) {
+        slot.busy = false
+        return
+      }
+      this.#dispatch(slot, next)
+    }
+  }
+
+  #closeGracefully(slot: WorkerSlot): void {
+    if (slot.idleTimer !== undefined) {
+      clearTimeout(slot.idleTimer)
+      slot.idleTimer = undefined
+    }
+    this.#slots.delete(slot)
+    slot.child.stdin?.end()
+  }
+
+  #dropSlot(slot: WorkerSlot, error: Error): void {
+    if (slot.idleTimer !== undefined) {
+      clearTimeout(slot.idleTimer)
+      slot.idleTimer = undefined
+    }
+    this.#slots.delete(slot)
+    const onExit = slot.onExit
+    slot.onExit = undefined
+    slot.onLine = undefined
+    killProcessGroup(slot.child, 'SIGTERM')
+    const force = setTimeout(() => killProcessGroup(slot.child, 'SIGKILL'), ABORT_KILL_GRACE_MS)
+    force.unref()
+    onExit?.(error)
+    this.#drainQueue()
+  }
+}
+
+function killProcessGroup(child: ChildProcess, processSignal: NodeJS.Signals): void {
+  if (process.platform === 'win32') {
+    child.kill(processSignal)
+    return
+  }
+  if (child.pid === undefined) return
+  try {
+    process.kill(-child.pid, processSignal)
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error
+  }
 }
 
 export class SessionWorkerAbortRegistry {

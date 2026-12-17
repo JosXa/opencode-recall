@@ -51,6 +51,7 @@ export interface FindSettings {
   readonly carriedSessions: number
   readonly passagesPerSession: number
   readonly passageChars: number
+  readonly judgePack: number
   readonly maxSessions: number
   readonly maxPassagesPerSession: number
   readonly sessionThreshold: number
@@ -95,19 +96,20 @@ export interface FocusSettings {
 
 export const DEFAULT_FIND_SETTINGS: FindSettings = {
   queryHits: 40,
-  candidateSessions: 30,
+  candidateSessions: 24,
   carriedSessions: 6,
-  passagesPerSession: 8,
+  passagesPerSession: 6,
   passageChars: 600,
-  maxSessions: 8,
+  judgePack: 6,
+  maxSessions: 6,
   maxPassagesPerSession: 3,
   sessionThreshold: 0.5,
   passageThreshold: 0.5,
-  outputChars: 28_000,
+  outputChars: 16_000,
   concurrency: 24,
   searchShards: 2,
-  weakMatch: 0.7,
-  partialMatch: 0.8,
+  weakMatch: 0.5,
+  partialMatch: 0.7,
   pickMargin: 0.1,
   pickSessions: 3,
 }
@@ -115,10 +117,10 @@ export const DEFAULT_FIND_SETTINGS: FindSettings = {
 export const DEFAULT_SCAN_SETTINGS: ScanSettings = {
   maxSessions: 1_000,
   maxInputTokens: 300_000,
-  pack: 32,
+  pack: 40,
   candidates: 12,
   minProbability: 0.2,
-  fallbackDays: 60,
+  fallbackDays: 14,
   digestChars: 700,
   promptSamples: 4,
   sessionsPerDirectory: 40,
@@ -126,19 +128,19 @@ export const DEFAULT_SCAN_SETTINGS: ScanSettings = {
 }
 
 export const DEFAULT_FOCUS_SETTINGS: FocusSettings = {
-  sessions: 4,
-  segmentTokens: 500,
+  sessions: 3,
+  segmentTokens: 1_000,
   windowTokens: 24_000,
-  maxScanTokens: 60_000,
-  readScanTokens: 150_000,
+  maxScanTokens: 36_000,
+  readScanTokens: 120_000,
   minScore: 0.5,
   segmentsPerSession: 2,
-  segmentChars: 2_500,
+  segmentChars: 2_200,
   textChars: 4_000,
-  toolChars: 400,
-  topSegments: 3,
+  toolChars: 800,
+  topSegments: 4,
   topNeighbours: 1,
-  topSegmentChars: 8_000,
+  topSegmentChars: 5_000,
 }
 
 export const DEFAULT_MAX_RUN_TOKENS = 1_500_000

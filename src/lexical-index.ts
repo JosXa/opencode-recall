@@ -191,7 +191,7 @@ export class LexicalIndex {
     limit: number,
   ): SessionHeader[] {
     const params: (string | number)[] = []
-    const clauses = buildFilterClauses(filters, params, 'sm')
+    const clauses = buildFilterClauses(this.#db, filters, params, 'sm')
     const directoryClauses = excludeDirectories.map((fragment) => {
       params.push(fragment)
       return ` and instr(sm.directory || '/', ?) = 0`
@@ -518,7 +518,7 @@ export class LexicalIndex {
 
   #searchParts(match: string, filters: Filters, cap: number): readonly LexicalPartRow[] {
     const params: (string | number)[] = [match]
-    const where = buildFilterClauses(filters, params, 'pm')
+    const where = buildFilterClauses(this.#db, filters, params, 'pm')
     params.push(cap)
     return this.#db
       .query<LexicalPartRow, (string | number)[]>(`
@@ -545,7 +545,7 @@ export class LexicalIndex {
 
   #searchSessions(match: string, filters: Filters, cap: number): readonly LexicalSessionRow[] {
     const params: (string | number)[] = [match]
-    const where = buildFilterClauses(filters, params, 'sm')
+    const where = buildFilterClauses(this.#db, filters, params, 'sm')
     params.push(cap)
     return this.#db
       .query<LexicalSessionRow, (string | number)[]>(`
@@ -749,15 +749,31 @@ function spread<T>(items: readonly T[], count: number): T[] {
   return Array.from({ length: count }, (_, position) => items[Math.round(position * step)] as T)
 }
 
+const SESSION_FILTER_CACHE = new WeakMap<Database, readonly string[]>()
+
+export function prepareSessionFilter(db: Database, sessionIds: readonly string[]): void {
+  if (SESSION_FILTER_CACHE.get(db) === sessionIds) return
+  db.exec('create temp table if not exists recall_session_filter (id text primary key)')
+  db.transaction(() => {
+    db.exec('delete from recall_session_filter')
+    const insert = db.query<unknown, [string]>(
+      'insert or ignore into recall_session_filter (id) values (?)',
+    )
+    for (const id of sessionIds) insert.run(id)
+  })()
+  SESSION_FILTER_CACHE.set(db, sessionIds)
+}
+
 function buildFilterClauses(
+  db: Database,
   filters: Filters,
   params: (string | number)[],
   alias: 'pm' | 'sm',
 ): string {
   const clauses: string[] = []
   if (filters.sessionIds !== undefined) {
-    clauses.push(`${alias}.session_id in (select value from json_each(?))`)
-    params.push(JSON.stringify(filters.sessionIds))
+    prepareSessionFilter(db, filters.sessionIds)
+    clauses.push(`${alias}.session_id in (select id from recall_session_filter)`)
   }
   if (filters.after !== undefined) {
     clauses.push(`${alias}.time_created >= ?`)

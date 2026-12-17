@@ -431,17 +431,17 @@ export class HistoryDatabase {
         rows: this.readTextPartsForIndex(undefined),
       }
     }
-    // Raw projection tables keep this to two narrow scans; the session view
-    // would compute a per-session max over every transcript.
     const since = Math.max(0, cursor.updatedAt - PROJECTION_OVERLAP_MS)
+    const createdFloor = Math.max(0, since - 86_400_000)
     const sessionIds = this.#db
-      .query<{ readonly sessionId: string }, [number, number]>(`
+      .query<{ readonly sessionId: string }, [number, number, number]>(`
         select id as sessionId from session_v2 where time_updated >= ?
         union
-        select session_id as sessionId from session_message where time_updated >= ?
+        select session_id as sessionId from session_message
+          where time_created >= ? and time_updated >= ?
         order by sessionId
       `)
-      .all(since, since)
+      .all(since, createdFloor, since)
       .map((row) => row.sessionId)
     return {
       mode: 'incremental',
@@ -452,9 +452,6 @@ export class HistoryDatabase {
   }
 
   #eventLogBehindProjection(): boolean {
-    // V2 persists bus events only on request. Rows from early builds can stay
-    // in the log while every later session writes projections alone; an event
-    // cursor would then match forever and never index those sessions.
     if (!this.#hasTable('session_message')) return false
     const created = this.#db
       .query<{ readonly name: string }, []>('pragma table_info(event)')
@@ -474,7 +471,9 @@ export class HistoryDatabase {
       .query<{ readonly value: number }, []>(`
         select max(
           coalesce((select max(time_updated) from session_v2), 0),
-          coalesce((select max(time_updated) from session_message), 0)
+          coalesce((select max(time_updated) from (
+            select time_updated from session_message order by time_created desc limit 200
+          )), 0)
         ) as value
       `)
       .get()

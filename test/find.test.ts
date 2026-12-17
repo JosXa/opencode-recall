@@ -128,6 +128,27 @@ function stubbedDependencies(
   }
 }
 
+const packedAnswers = (
+  bySession: Record<string, Record<string, number>>,
+): ((decision: DecisionRequest) => Record<string, number>) => {
+  return (decision) => {
+    const out: Record<string, number> = {}
+    const sessions = decision.input.slice(1)
+    if (sessions.length === 0) {
+      const text = decision.input[0]?.text ?? ''
+      const matched = Object.entries(bySession).find(([sid]) => text.includes(`title ${sid}`))
+      return matched?.[1] ?? {}
+    }
+    sessions.forEach((entry, index) => {
+      const matched = Object.entries(bySession).find(([sid]) => entry.text.includes(`title ${sid}`))
+      for (const [key, value] of Object.entries(matched?.[1] ?? {})) {
+        out[`S${index + 1}_${key}`] = value
+      }
+    })
+    return out
+  }
+}
+
 const isAuto = (decision: DecisionRequest) =>
   decision.input[0]?.text.includes('title ses_auto') === true
 
@@ -144,8 +165,8 @@ describe('history_find pipeline', () => {
   })
 
   test('puts the judge footer first and packs the matching evidence', async () => {
-    const deps = stubbedDependencies((decision) =>
-      isAuto(decision) ? { c1: 0.94, p2: 0.91 } : { c1: 0.1 },
+    const deps = stubbedDependencies(
+      packedAnswers({ ses_auto: { c1: 0.94 }, ses_other: { c1: 0.1 } }),
     )
     const output = await findEvidence(
       request({
@@ -156,38 +177,43 @@ describe('history_find pipeline', () => {
     )
     const lines = output.split('\n')
 
-    expect(lines[0]).toMatch(/^\[jev calls=2 input_tokens=200 ms=\d+\]$/)
-    expect(deps.decisions).toHaveLength(2)
+    expect(lines[0]).toMatch(/^\[jev calls=1 input_tokens=100 ms=\d+\]$/)
+    expect(deps.decisions).toHaveLength(1)
     expect(deps.decisions[0]?.questions.map((question) => question.name)).toEqual([
-      'c1',
-      'p1',
-      'p2',
-      'p3',
+      'S1_c1',
+      'S2_c1',
     ])
     expect(lines[1]).toBe(
       'history_find: 1 of 2 judged sessions match all criteria (p>=0.5); 2 queries.',
     )
     expect(output).toContain('## v2::ses_auto match=0.94 (c1=0.94)')
     expect(output).toContain(
-      '  - 0.91 v2::msg_prt_a1 assistant 2026-11-01T10:05: Implemented ghost text',
+      '  - hit v2::msg_prt_a1 assistant 2026-11-01T10:05: Implemented ghost text',
     )
-    expect(output).not.toContain('Unrelated build log')
     expect(output).toContain('held back: 0 matching sessions')
     expect(output).toContain('1 sessions below threshold')
     expect(deps.scans).toHaveLength(0)
   })
 
   test('lists the nearest sessions with per-criterion probabilities when nothing matches', async () => {
-    const deps = stubbedDependencies(() => ({ c1: 0.6, c2: 0.2 }))
+    const deps = stubbedDependencies(
+      packedAnswers({
+        ses_auto: { c1: 0.6, c2: 0.2 },
+        ses_other: { c1: 0.6, c2: 0.2 },
+      }),
+    )
     const output = await findEvidence(request({ criteria: ['topic', 'evidence'] }), deps)
 
     expect(output).toContain('No session matched every criterion. Nearest sessions:')
     expect(output).toContain('match=0.20 (c1=0.60 c2=0.20) partial 1/2')
   })
 
-  test('packs sessions that clearly meet some criteria when each covers part of the request', async () => {
-    const deps = stubbedDependencies((decision) =>
-      isAuto(decision) ? { c1: 0.92, c2: 0.1, p2: 0.9 } : { c1: 0.1, c2: 0.95 },
+  test('packs sessions that clearly meet some criteria without triggering a fallback scan', async () => {
+    const deps = stubbedDependencies(
+      packedAnswers({
+        ses_auto: { c1: 0.92, c2: 0.1 },
+        ses_other: { c1: 0.1, c2: 0.95 },
+      }),
     )
     const output = await findEvidence(
       request({ queries: ['autocomplete'], criteria: ['adds autocomplete', 'documents it'] }),
@@ -199,8 +225,9 @@ describe('history_find pipeline', () => {
     )
     expect(output).toContain('## v2::ses_other match=0.10 (c1=0.10 c2=0.95) partial 1/2')
     expect(output).toContain('## v2::ses_auto match=0.10 (c1=0.92 c2=0.10) partial 1/2')
-    expect(output).toContain('  - 0.90 v2::msg_prt_a1')
+    expect(output).toContain('  - hit v2::msg_prt_a1')
     expect(output).not.toContain('Nearest sessions')
+    expect(deps.scans).toHaveLength(0)
   })
 
   test('hands over to the standard history tools when the judge is down', async () => {
@@ -216,7 +243,7 @@ describe('history_find pipeline', () => {
 
     expect(output.split('\n')).toEqual([
       expect.stringMatching(/^\[jev calls=0 input_tokens=0 /),
-      `judge unavailable: 2 of 2 decision calls failed (Provider request failed with HTTP 402: no available credits); ${STANDARD_FALLBACK_NOTICE}`,
+      `judge unavailable: 1 of 1 decision calls failed (Provider request failed with HTTP 402: no available credits); ${STANDARD_FALLBACK_NOTICE}`,
       '<history_search results>',
     ])
     expect(deps.judgeDowns).toHaveLength(1)
@@ -255,6 +282,7 @@ describe('history_find pipeline', () => {
     const attempts = new Map<string, number>()
     const decide = answerAll(() => ({ c1: 0.8 }))
     const deps = stubbedDependencies(() => ({}), {
+      judge: { ...JUDGE, find: { ...DEFAULT_FIND_SETTINGS, judgePack: 1 }, focus: { ...JUDGE.focus, sessions: 0 } },
       decide: async (decision) => {
         const session = isAuto(decision) ? 'auto' : 'other'
         const attempt = (attempts.get(session) ?? 0) + 1
@@ -353,7 +381,9 @@ describe('history_find pipeline', () => {
   })
 
   test('drops matching sessions that exceed the output budget and counts them', async () => {
-    const deps = stubbedDependencies(() => ({ c1: 0.9, p1: 0.9, p2: 0.9, p3: 0.9 }))
+    const deps = stubbedDependencies(
+      packedAnswers({ ses_auto: { c1: 0.9 }, ses_other: { c1: 0.9 } }),
+    )
     const output = await findEvidence(request(), {
       ...deps,
       judge: { ...deps.judge, find: { ...DEFAULT_FIND_SETTINGS, outputChars: 900 } },
@@ -363,12 +393,14 @@ describe('history_find pipeline', () => {
   })
 
   test('reuses cached verdicts and carries matches into the next call of the same run', async () => {
-    const deps = stubbedDependencies((decision) => (isAuto(decision) ? { c1: 0.9 } : { c1: 0.1 }))
+    const deps = stubbedDependencies(
+      packedAnswers({ ses_auto: { c1: 0.9 }, ses_other: { c1: 0.1 } }),
+    )
     await findEvidence(request(), deps)
-    expect(deps.decisions).toHaveLength(2)
+    expect(deps.decisions).toHaveLength(1)
 
     const again = await findEvidence(request(), deps)
-    expect(deps.decisions).toHaveLength(2)
+    expect(deps.decisions).toHaveLength(1)
     expect(again.split('\n')[0]).toMatch(/^\[jev calls=0 input_tokens=0 /)
 
     const carried = await findEvidence(request({ queries: ['different words'] }), {
@@ -380,7 +412,10 @@ describe('history_find pipeline', () => {
   })
 
   test('hands over to the standard history tools once the run token budget is spent', async () => {
-    const deps = stubbedDependencies(() => ({ c1: 0.9 }), { run: new RecallRun(10) })
+    const deps = stubbedDependencies(
+      packedAnswers({ ses_auto: { c1: 0.9 }, ses_other: { c1: 0.9 } }),
+      { run: new RecallRun(10) },
+    )
     const output = await findEvidence(request(), deps)
 
     expect(deps.decisions).toHaveLength(0)
@@ -408,11 +443,11 @@ describe('history_find pipeline', () => {
       ],
     }
     const requested: string[][] = []
+    const judgeAnswers = packedAnswers({ ses_auto: { c1: 0.9 }, ses_other: { c1: 0.1 } })
     const deps = stubbedDependencies(
       (decision) => {
-        if (decision.questions.some((question) => question.name === 'S1'))
-          return { S1: 0.95, S1_final: 0.9 }
-        return isAuto(decision) ? { c1: 0.9, p2: 0.8 } : { c1: 0.1 }
+        if (decision.questions.some((question) => question.name === 'S1')) return { S1: 0.95 }
+        return judgeAnswers(decision)
       },
       {
         transcripts: async (cursors) => {
@@ -427,18 +462,18 @@ describe('history_find pipeline', () => {
     })
 
     expect(requested).toEqual([['v2::msg_prt_a1']])
-    expect(output).toContain('  ▸ #0-#1 p=0.95 final=0.90 v2::msg_1')
+    expect(output).toContain('  ▸ #0-#1 p=0.95 v2::msg_1')
     expect(output).toContain('Tab is reserved for agent switching')
-    expect(output).toContain('  - 0.80 v2::msg_prt_a1')
+    expect(output).toContain('  - hit v2::msg_prt_a1')
   })
 
   test('focuses the nearest sessions when none matches so buried evidence still surfaces', async () => {
     const requested: string[][] = []
+    const judgeAnswers = packedAnswers({ ses_auto: { c1: 0.3 }, ses_other: { c1: 0.05 } })
     const deps = stubbedDependencies(
       (decision) => {
-        if (decision.questions.some((question) => question.name === 'S1'))
-          return { S1: 0.92, S1_final: 0.5 }
-        return isAuto(decision) ? { c1: 0.3 } : { c1: 0.05 }
+        if (decision.questions.some((question) => question.name === 'S1')) return { S1: 0.92 }
+        return judgeAnswers(decision)
       },
       {
         transcripts: async (cursors) => {
@@ -465,25 +500,28 @@ describe('history_find pipeline', () => {
       judge: { ...deps.judge, focus: JUDGE.focus },
     })
 
-    expect(requested).toEqual([['v2::ses_auto']])
+    expect(requested).toEqual([['v2::msg_prt_a1']])
     expect(output).toContain('No session matched every criterion. Nearest sessions:')
-    expect(output).toContain('  ▸ #0-#0 p=0.92 final=0.50 v2::msg_9')
+    expect(output).toContain('  ▸ #0-#0 p=0.92 v2::msg_9')
   })
 
   test('scans the fallback window when the best search match is weak', async () => {
-    const deps = stubbedDependencies((decision) => (isAuto(decision) ? { c1: 0.6 } : { c1: 0.1 }))
+    const deps = stubbedDependencies(
+      packedAnswers({ ses_auto: { c1: 0.35 }, ses_other: { c1: 0.1 } }),
+    )
     const output = await findEvidence(request(), deps)
 
-    expect(output).toContain('history_find: 1 of 2 judged sessions match')
+    expect(output).toContain('history_find: 0 of 2 judged sessions match')
     expect(deps.scans).toEqual([{ withinDays: JUDGE.scan.fallbackDays }])
   })
 
   test('orders close top matches by one pairwise decision and shows its probability', async () => {
     const isPick = (decision: DecisionRequest) =>
       decision.questions.some((question) => question.instructions.startsWith('Of the 2 sessions'))
+    const judgeAnswers = packedAnswers({ ses_auto: { c1: 0.92 }, ses_other: { c1: 0.88 } })
     const deps = stubbedDependencies((decision) => {
       if (isPick(decision)) return { S1: 0.2, S2: 0.85 }
-      return isAuto(decision) ? { c1: 0.92 } : { c1: 0.88 }
+      return judgeAnswers(decision)
     })
     const output = await findEvidence(request(), deps)
 
@@ -493,11 +531,53 @@ describe('history_find pipeline', () => {
     expect(output).toContain('## v2::ses_auto match=0.92 (c1=0.92) best=0.20')
   })
 
+  test('interleaves partial matches across criteria so every covered criterion gets focus slots', async () => {
+    const requested: string[][] = []
+    const judgeAnswers = packedAnswers({
+      ses_a1: { c1: 0.95, c2: 0.05 },
+      ses_a2: { c1: 0.92, c2: 0.05 },
+      ses_b1: { c1: 0.05, c2: 0.9 },
+    })
+    const deps = stubbedDependencies(
+      (decision) => {
+        if (decision.questions.some((question) => question.name === 'S1')) return { S1: 0.85 }
+        return judgeAnswers(decision)
+      },
+      {
+        search: async () => ({
+          lists: [[hit('ses_a1', 'prt_1'), hit('ses_a2', 'prt_2'), hit('ses_b1', 'prt_3')]],
+        }),
+        digest: async (targets) =>
+          targets.map((target) => ({
+            cursor: target.cursor,
+            started: '2026-11-01T10:00:00.000Z',
+            updated: '2026-11-01T10:05:00.000Z',
+            messages: 2,
+            firstPrompt: `prompt for ${target.cursor}`,
+            anchorCursor: `${target.cursor}_anchor`,
+            passages: [],
+          })),
+        transcripts: async (cursors) => {
+          requested.push([...cursors])
+          return []
+        },
+      },
+    )
+    await findEvidence(request({ criteria: ['topic A', 'topic B'] }), {
+      ...deps,
+      judge: { ...deps.judge, focus: { ...JUDGE.focus, sessions: 2 } },
+    })
+
+    expect(requested).toEqual([['v2::ses_a1_anchor', 'v2::ses_b1_anchor']])
+  })
+
   test('skips the pairwise pick when the best match leads clearly', async () => {
-    const deps = stubbedDependencies((decision) => (isAuto(decision) ? { c1: 0.95 } : { c1: 0.7 }))
+    const deps = stubbedDependencies(
+      packedAnswers({ ses_auto: { c1: 0.95 }, ses_other: { c1: 0.7 } }),
+    )
     const output = await findEvidence(request(), deps)
 
-    expect(deps.decisions).toHaveLength(2)
+    expect(deps.decisions).toHaveLength(1)
     expect(output).not.toContain('best=')
   })
 
@@ -709,22 +789,25 @@ describe('session passages', () => {
     expect(cut).toContain('decisive autocomplete fix')
   })
 
-  test('digests a session with dates, message count, first prompt and qualified cursors', () => {
+  test('digests a session with dates, message count, first prompt, last answer and qualified cursors', () => {
     const digest = digestSession(
       'v2::ses_auto',
       'v2',
       [
         part('prt_a', 'user', 'add autocomplete', 0),
         part('prt_b', 'assistant', 'autocomplete done', 4),
+        part('prt_c', 'assistant', 'final summary conclusion', 8),
       ],
-      { queries: ['autocomplete'], hitPartIds: [], limit: 4, chars: 200 },
+      { queries: ['autocomplete'], hitPartIds: ['prt_b'], limit: 4, chars: 200 },
     )
     expect(digest).toMatchObject({
       cursor: 'v2::ses_auto',
       started: '2026-11-01T10:00:00.000Z',
-      updated: '2026-11-01T10:04:00.000Z',
-      messages: 2,
+      updated: '2026-11-01T10:08:00.000Z',
+      messages: 3,
       firstPrompt: 'add autocomplete',
+      lastAnswer: 'final summary conclusion',
+      anchorCursor: 'v2::msg_prt_b',
     })
     expect(digest.passages.map((passage) => passage.cursor)).toEqual([
       'v2::msg_prt_a',
@@ -824,7 +907,7 @@ describe('judge availability', () => {
   test('a judge that dies between two calls of one run hands the second call over', async () => {
     const run = new RecallRun(1_000_000)
     let alive = true
-    const answered = answerAll(() => ({ c1: 0.9, p1: 0.8 }))
+    const answered = answerAll(packedAnswers({ ses_auto: { c1: 0.9 }, ses_other: { c1: 0.9 } }))
     const deps = stubbedDependencies(() => ({}), {
       run,
       decide: (decision) =>
@@ -844,7 +927,7 @@ describe('judge availability', () => {
   test('cached verdicts keep answering a repeated question after the judge dies', async () => {
     const run = new RecallRun(1_000_000)
     let alive = true
-    const answered = answerAll(() => ({ c1: 0.9, p1: 0.8 }))
+    const answered = answerAll(packedAnswers({ ses_auto: { c1: 0.9 }, ses_other: { c1: 0.9 } }))
     const deps = stubbedDependencies(() => ({}), {
       run,
       decide: (decision) =>
@@ -862,6 +945,7 @@ describe('judge availability', () => {
   test('keeps judged evidence when only a minority of sessions fail', async () => {
     const answered = answerAll(() => ({ c1: 0.9 }))
     const deps = stubbedDependencies(() => ({}), {
+      judge: { ...JUDGE, find: { ...DEFAULT_FIND_SETTINGS, judgePack: 1 }, focus: { ...JUDGE.focus, sessions: 0 } },
       search: threeSessionSearch,
       decide: (decision) =>
         sessionOf(decision) === 'ses_third'
@@ -878,6 +962,7 @@ describe('judge availability', () => {
   test('hands over when most sessions fail even though one was judged', async () => {
     const answered = answerAll(() => ({ c1: 0.9 }))
     const deps = stubbedDependencies(() => ({}), {
+      judge: { ...JUDGE, find: { ...DEFAULT_FIND_SETTINGS, judgePack: 1 }, focus: { ...JUDGE.focus, sessions: 0 } },
       search: threeSessionSearch,
       decide: (decision) =>
         sessionOf(decision) === 'ses_auto'
@@ -892,13 +977,12 @@ describe('judge availability', () => {
   })
 
   test('a single transient failure is retried and leaves no trace', async () => {
-    const answered = answerAll(() => ({ c1: 0.9, p1: 0.8 }))
-    const seen = new Set<string>()
+    const answered = answerAll(packedAnswers({ ses_auto: { c1: 0.9 }, ses_other: { c1: 0.9 } }))
+    let failed = false
     const deps = stubbedDependencies(() => ({}), {
       decide: (decision) => {
-        const sid = sessionOf(decision) ?? ''
-        if (seen.has(sid)) return answered(decision)
-        seen.add(sid)
+        if (failed) return answered(decision)
+        failed = true
         return Promise.reject(new Error('socket hang up'))
       },
     })

@@ -105,4 +105,37 @@ describe('native V2 history projection', () => {
       expect(normalizeWindow(db.readSession('ses_chat')).messages.map(message => message.id)).toContain('msg_presence')
     } finally { db.close(); writer.close(); rmSync(root, { recursive: true, force: true }) }
   })
+
+  test('reads external V2 session_part rows for assistant text and tool calls', () => {
+    const root = mkdtempSync(join(tmpdir(), 'recall-v2-parts-'))
+    const path = join(root, 'history.db')
+    const writer = new Database(path)
+    writer.exec(`
+      create table session_v2(id text primary key, title text, directory text, time_updated integer);
+      create table session_message(id text primary key, session_id text, type text, seq integer, time_created integer, time_updated integer, data text);
+      create table session_part(message_id text, session_id text, ordinal integer, type text, call_id text, time_created integer, time_updated integer, data text);
+      insert into session_v2 values('ses_p', 'External parts', '/project', 200);
+      insert into session_message values
+        ('msg_u', 'ses_p', 'user', 1, 100, 100, '{"text":"check endpoint"}'),
+        ('msg_a', 'ses_p', 'assistant', 2, 110, 200, '{"content":[]}');
+      insert into session_part values
+        ('msg_a', 'ses_p', 0, 'reasoning', NULL, 111, 112, '{"type":"reasoning","text":"hidden"}'),
+        ('msg_a', 'ses_p', 1, 'tool', 'call_1', 113, 150, '{"type":"tool","id":"call_1","name":"shell","state":{"status":"completed","input":{"command":"curl /spend/logs"},"content":[{"type":"text","text":"200 ok"}]}}'),
+        ('msg_a', 'ses_p', 2, 'text', NULL, 151, 200, '{"type":"text","text":"The spend endpoint returned 200 ok."}');
+    `)
+    const db = new HistoryDatabase(path)
+    try {
+      const window = normalizeWindow(db.readSession('ses_p'))
+      expect(window.messages[1]?.parts).toHaveLength(2)
+      expect(window.messages[1]?.parts[0]).toMatchObject({ type: 'tool', toolName: 'shell', output: '200 ok' })
+      expect(window.messages[1]?.parts[1]).toMatchObject({ type: 'text', text: 'The spend endpoint returned 200 ok.' })
+      expect(db.readTextPartsForIndex(undefined).map((row) => row.text)).toContain(
+        'The spend endpoint returned 200 ok.',
+      )
+    } finally {
+      db.close()
+      writer.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })

@@ -1,7 +1,15 @@
 import { pathToFileURL } from 'node:url'
 import type { Database } from './sqlite.js'
 
-/** Read the host's materialized projection, never replay events or mutate its database. */
+function externalPartsClause(db: Database, tables: ReadonlySet<string>): string {
+  if (!tables.has('session_part')) return ''
+  db.function('recall_v2_part', projectionPart)
+  return ` union all
+      select sp.message_id || ':sp:' || printf('%08d', sp.ordinal) as id, sp.message_id, sp.session_id,
+        recall_v2_part(sp.type, sp.data) as data, sp.time_updated
+      from main.session_part sp where sp.type in ('text', 'tool')`
+}
+
 export function installHistorySchema(db: Database, legacyPath?: string): void {
   if (legacyPath !== undefined) {
     const uri = pathToFileURL(legacyPath)
@@ -56,8 +64,7 @@ export function installHistorySchema(db: Database, legacyPath?: string): void {
     return
   }
   db.function('recall_v2_parts', projectionParts)
-  // V2 IDs remain canonical. A database containing an old copy of a migrated
-  // session must not expose that copy as a second transcript.
+  const externalParts = externalPartsClause(db, tables)
   const oldSessions = legacy
     ? `${sessions} where id not in (select id from main.session_v2) union all `
     : ''
@@ -69,7 +76,6 @@ export function installHistorySchema(db: Database, legacyPath?: string): void {
     : ''
   db.exec(`
     create temp view session as ${oldSessions}
-      -- V2 sessions can have no title before automatic title generation finishes.
       select s.id, coalesce(s.title, '') as title, s.directory,
         max(s.time_updated, coalesce((select max(m.time_updated) from main.session_message m where m.session_id = s.id), 0)) as time_updated,
         ${parentColumn('main', 'session_v2')} as parent_id
@@ -83,7 +89,7 @@ export function installHistorySchema(db: Database, legacyPath?: string): void {
     create temp view part as ${oldParts}
       select m.id || ':' || printf('%08d', p.key) as id, m.id as message_id, m.session_id,
         p.value as data, m.time_updated
-      from main.session_message m, json_each(recall_v2_parts(m.type, m.data)) p;
+      from main.session_message m, json_each(recall_v2_parts(m.type, m.data)) p${externalParts};
   `)
 }
 
@@ -216,4 +222,11 @@ export function projectionParts(type: string, data: string): string {
       break
   }
   return JSON.stringify(parts)
+}
+
+export function projectionPart(type: string, data: string): string {
+  const value = record(JSON.parse(data))
+  if (type === 'tool') return JSON.stringify(tool(value))
+  if (type === 'text') return JSON.stringify({ type: 'text', text: String(value.text ?? '') })
+  return '{}'
 }
