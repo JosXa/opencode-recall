@@ -95,22 +95,18 @@ pnpm run build
 
 ## Prompt autocomplete (opt in)
 
-Recall can show one dim suggestion at the end of the prompt. While you type, Luna
-completes your draft immediately while Recall finds earlier human prompts with
-similar prefixes. A second Luna call applies those examples of your wording
-when they arrive, while the first suggestion remains usable during refinement.
-Accepting a suggestion cancels refinement so accepted text stays intact.
-If you keep typing along the visible suggestion, Recall refines your updated
-draft after the next typing pause while keeping the suggestion visible.
-Cached suggestions resume unfinished refinement. Completed refinements are reused.
-When a turn ends, the session's model suggests a short next action in
-the empty input. Suggestions stay outside the edit buffer until you accept them.
-After 500 ms without typing, a small gray `•` pulses inside the caret cell while
-generation runs without an available suggestion. The dot hides as soon as a
-suggestion appears, including during refinement or background refill.
-Its display delay is separate from autocomplete timing.
-Edits to trailing spaces keep the dot visible and preserve its display deadline.
-Cached suggestions stay visible while the background request runs.
+Recall can show one dim suggestion at the end of the prompt. While you type, Recall
+pre-warms earlier human prompts with similar prefixes on word boundaries (throttled
+so fast typing stays light on CPU), then sends one recall-assisted request to
+`autocompleteModel` after a 150 ms typing pause and streams tokens straight into the
+ghost overlay as they arrive. Cached suggestions and prefetched continuations stay
+reusable across pauses. When a turn ends, the session's model suggests a short next
+action in the empty input. Suggestions stay outside the edit buffer until you accept
+them. After 500 ms without typing, a small gray `•` pulses inside the caret cell while
+generation runs without an available suggestion. The dot hides as soon as the first
+streamed words appear. Its display delay is separate from autocomplete timing. Edits
+to trailing spaces keep the dot visible and preserve its display deadline. Cached
+suggestions stay visible while a background refill runs.
 
 Autocomplete is off by default. Turn it on in the server plugin registration
 (`opencode.json`):
@@ -121,18 +117,22 @@ Autocomplete is off by default. Turn it on in the server plugin registration
     "package": "file:///path/to/opencode-recall/dist",
     "options": {
       "autocomplete": true,
-      "autocompleteModel": "openai/gpt-6-luna-fast"
+      "autocompleteModel": "claude/sonnet-5#none"
     }
   }]
 }
 ```
 
-`autocompleteModel` takes `provider/model` with an optional `#variant`, such as
-`claude/sonnet-5.5#low`; it defaults to `openai/gpt-6-luna-fast`. Typing
-suggestions go through a provider's `josxa.generate.<provider>` RPC when a plugin
-registers one, so providers that authenticate in session hooks still work.
-The claude-provider plugin registers `josxa.generate.claude`. Other providers use
-OpenCode's stateless generation.
+`autocompleteModel` takes `provider/model` with an optional `#variant` (defaults to
+`openai/gpt-6-luna-fast` when unset). Recommended models:
+
+- **`claude/sonnet-5#none`** — best balance of wording quality and speed (no reasoning overhead).
+- **`claude/haiku-5.5#none`** — lowest latency when speed matters most.
+
+Typing suggestions go through a provider's `josxa.generate.<provider>` RPC when a
+plugin registers one, streaming `delta` events live into the prompt when supported
+(`claude-provider` streams SSE deltas via `josxa.generate.claude`). Other providers
+use OpenCode's stateless generation.
 
 Also register the same package in the TUI configuration (`cli.json`) so the
 prompt can show suggestions. The TUI follows the connected server: while the
@@ -147,8 +147,7 @@ Short prose replies start one background request before the first acceptance.
 Longer replies refill as you use the cached chunks.
 Adding, deleting, or replacing trailing spaces preserves the debounce deadline,
 active generation, and cached chunks. Other edits or dismissal cancel the background request.
-Superseded generations close their provider connections, including a slower
-initial call when refinement finishes first.
+Superseded generations abort and close their upstream provider connections.
 **Ctrl+Right** or **Alt+Right** accepts one word. **Enter** submits only
 the text you have typed or accepted. Suggestions hide while selecting text,
 moving away from the end, using shell mode, or opening snippets and native menus.
@@ -300,7 +299,7 @@ Set `judge.model` to a decision model such as `typesafe-ai/jev-latest` to give t
 }
 ```
 
-`history_find({ queries, criteria, withinDays?, after?, before?, directory?, currentSession? })` runs all queries through one lexical and semantic search. With a time window, or with no queries, it also has the decision model score compact digests of every main session in the window, so sessions described only by a screenshot or a file name still surface. It judges every candidate session against each criterion, reads the whole transcript of the best sessions in segments (tool calls included) and returns the matching sessions with their best segments and passages, cursors and probabilities. Verdicts, segment scores and matching sessions are kept for the rest of the recall run, so a second call is cheap; `judge.maxRunTokens` caps the decision-model input per run. `history_read` gains a `criteria` option that returns only the matching segments of the containing session. `currentSession` works as in `history_search`; with `only`, `history_find` skips search and scan and judges the segments of the calling session directly, or returns a plain window of it when the judge is down.
+`history_find({ queries, criteria, withinDays?, after?, before?, directory?, currentSession?, maxChars? })` runs all queries through one lexical and semantic search. With a time window, or with no queries, it also has the decision model score compact digests of every main session in the window, so sessions described only by a screenshot or a file name still surface. It judges every candidate session against each criterion, reads the whole transcript of the best sessions in segments (tool calls included) and returns the matching sessions with their best segments and passages, cursors and probabilities. Verdicts, segment scores and matching sessions are kept for the rest of the recall run, so a second call is cheap; `judge.maxRunTokens` caps the decision-model input per run. `history_read` gains a `criteria` option that returns only the matching segments of the containing session. `currentSession` works as in `history_search`; with `only`, `history_find` skips search and scan and judges the segments of the calling session directly, or returns a plain window of it when the judge is down.
 
 With a working judge, the recall agent sees `history_find`, `history_read` and `session_save`. Without one, the agent keeps the four original history tools and prompt. The first line of every judged tool result reports decision-model usage as `[jev calls=<n> input_tokens=<t> ms=<wall>]`.
 
@@ -381,7 +380,7 @@ Run `pnpm run eval:embeddings` to compare installed embedding models against the
 
 Recall creates the native OpenCode V2 `recall` agent and preserves settings in `agents.recall`. The plugin supplies its description, subagent mode, system prompt, and history permissions. Other agent settings, including `model` and `request`, stay under your control. If the configured model is unavailable, Recall removes that stale selection and lets OpenCode resolve its normal default model.
 
-For example, configure a small model for Recall independently of the parent agent:
+For example, configure a fast, low-reasoning model for Recall independently of the parent agent. **`claude/haiku-5.5#low`** (or `litellm/claude-haiku-5.5#low`) is recommended for fast two-turn synthesis without overthinking:
 
 ```jsonc
 // ~/.config/opencode/opencode.json
@@ -389,12 +388,7 @@ For example, configure a small model for Recall independently of the parent agen
   "$schema": "https://opencode.ai/config.json",
   "agents": {
     "recall": {
-      "model": "example-provider/recall-mini",
-      "request": {
-        "body": {
-          "reasoningEffort": "low"
-        }
-      }
+      "model": "claude/haiku-5.5#low"
     }
   }
 }
