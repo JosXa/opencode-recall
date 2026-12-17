@@ -115,7 +115,12 @@ export type HistoryWorkerRequest =
     }
   | {
       readonly kind: 'prompt-examples'
-      readonly args: SourceOptions & { readonly prefix: string; readonly sync?: boolean }
+      readonly args: SourceOptions & {
+        readonly prefix: string
+        readonly directory?: string | undefined
+        readonly situation?: string | undefined
+        readonly sync?: boolean
+      }
       readonly context: { readonly sessionID: string }
     }
   | {

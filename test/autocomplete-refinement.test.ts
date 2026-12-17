@@ -223,3 +223,25 @@ test('speculative warmExamples throttles fast typing bursts and avoids keystroke
   expect(warmExamples.mock.calls.length).toBeGreaterThanOrEqual(2)
   controller.dispose()
 })
+
+test('fragment stops at model-emitted fork boundaries before full sentence end and rebases on trailing spaces', async () => {
+  vi.useFakeTimers()
+  const pending = Promise.withResolvers<SuggestOutput>()
+  const request = vi.fn((_input: SuggestInput, _signal: AbortSignal) => pending.promise)
+  const controller = new AutocompleteController(request, vi.fn(), 150, undefined, { stream: true })
+  controller.update(state('run '))
+  await vi.advanceTimersByTimeAsync(150)
+  pending.resolve({
+    text: 'run the tests and if they pass, commit and push.',
+    forks: [13, 30],
+    refined: true,
+  })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(controller.preview).toBe('the tests and if they pass, commit and push.')
+  expect(controller.fragment).toBe('the tests')
+  controller.accepted('run the tests')
+  expect(controller.fragment).toBe(' and if they pass')
+  controller.accepted('run the tests and if they pass')
+  expect(controller.fragment).toBe(', commit and push.')
+  controller.dispose()
+})

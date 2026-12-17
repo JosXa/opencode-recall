@@ -397,6 +397,10 @@ export class RecallSidecarIndex {
     return this.#lexical.search(query, options)
   }
 
+  public lexicalUserPrefix(query: string, options: SearchOptions): SearchRow[] {
+    return this.#lexical.searchUserPrefix(query, options)
+  }
+
   public sessionParts(sessionId: string, maxChars: number): SessionPart[] {
     return this.#lexical.sessionParts(sessionId, maxChars)
   }

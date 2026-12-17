@@ -146,6 +146,7 @@ async function executePromptExamples(
         request.args.prefix,
         currentSessionCursor(request.context.sessionID, request.args),
         provider,
+        { directory: request.args.directory, situation: request.args.situation },
       ),
     )
   } finally {

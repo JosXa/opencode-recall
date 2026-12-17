@@ -140,8 +140,10 @@ nothing and starts no model requests. Restart the server after changing these
 settings.
 
 The preview shows up to three sentences. After a heading or in a list, Recall can
-suggest up to three items instead. Press **Right** to accept one sentence or one
-list item, including its line break and marker. Press **Escape** to dismiss the rest.
+suggest up to three items instead. Press **Right** to accept up to the model's
+nearest fork boundary (where a new idea or clause begins), falling back to one
+sentence or one list item including its line break and marker. Press **Escape** to
+dismiss the rest.
 Short prose replies start one background request before the first acceptance.
 Longer replies refill as you use the cached chunks.
 Adding, deleting, or replacing trailing spaces preserves the debounce deadline,

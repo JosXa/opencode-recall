@@ -4,6 +4,8 @@ import { autocompleteFormat, autocompleteVariant } from '../src/autocomplete-for
 import {
   extractPartialContinuation,
   normalizePartialSuggestion,
+  normalizeSuggestions,
+  parseForks,
   registerAutocomplete,
 } from '../src/autocomplete.js'
 import type {
@@ -291,7 +293,27 @@ test('extractPartialContinuation decodes streaming JSON safely and ignores NONE 
   expect(extractPartialContinuation('{"continuation":"NONE"}')).toBeUndefined()
   expect(extractPartialContinuation('{"continuation":"the tests\\')).toBe('the tests')
   expect(extractPartialContinuation('{"continuation":"line1\\nline2\\u0021')).toBe('line1\nline2!')
-  expect(normalizePartialSuggestion(' the tests', input)).toBe('run the tests')
+  expect(normalizePartialSuggestion(' the tests¦ and push', input)).toEqual({
+    text: 'run the tests and push',
+    forks: [13],
+  })
+})
+
+test('parseForks strips markers without double spaces and normalizeSuggestions exposes fork offsets', () => {
+  expect(parseForks(' the tests ¦ and if they pass¦, commit¦ ')).toEqual({
+    text: ' the tests and if they pass, commit',
+    forks: [10, 27],
+  })
+  expect(parseForks('¦leading and trailing¦')).toEqual({
+    text: 'leading and trailing',
+    forks: [],
+  })
+  const out = normalizeSuggestions(
+    '{"continuation":" the tests¦ and if they pass¦, commit and push."}',
+    input,
+  )
+  expect(out.text).toBe('run the tests and if they pass, commit and push.')
+  expect(out.forks).toEqual([13, 30])
 })
 
 test('superseded drafts cancel retrieval; disposal bounds and cancels remaining workers', async () => {

@@ -46,6 +46,64 @@ function previousUserText(
   return user ? submittedText(user.metadata, user.text).slice(-1000) : ''
 }
 
+function replySituation(
+  reply:
+    | {
+        readonly type: string
+        readonly content?: readonly { readonly type: string; readonly text?: string }[]
+      }
+    | undefined,
+): string {
+  if (reply?.type !== 'assistant' || !reply.content) return ''
+  return reply.content
+    .flatMap((part) => (part.type === 'text' && part.text ? [part.text] : []))
+    .join('\n')
+    .slice(-2000)
+}
+
+function buildPromptSnapshot(
+  context: Plugin.Context,
+  sessionID: string,
+  editor: TextareaRenderable | undefined,
+): PromptSnapshot {
+  const messages = sessionID ? (context.data.session.message.list(sessionID) ?? []) : []
+  const reply = messages.findLast(
+    (message) =>
+      message.type === 'assistant' && message.content.some((part) => part.type === 'text'),
+  )
+  const latest = messages.findLast(
+    (message) => message.type === 'user' || message.type === 'assistant',
+  )
+  const users = messages.filter((message) => message.type === 'user')
+  const recentUsers = recentUserTexts(users)
+  const directory = context.data.location.default()?.directory ?? ''
+  const text = editor?.plainText ?? ''
+  const idle = !sessionID || context.data.session.status(sessionID) === 'idle'
+  return {
+    scope: `${sessionID}:${reply?.id ?? 'home'}`,
+    sessionID,
+    situation: replySituation(reply),
+    previousUser: previousUserText(users.at(-1)),
+    ...(recentUsers.length > 0 ? { recentUsers } : {}),
+    ...(directory ? { directory } : {}),
+    text,
+    mode: text ? 'typing' : 'next',
+    eligible: eligible(editor, text, latest?.type === 'assistant' && idle),
+  }
+}
+
+function recentUserTexts(
+  users: readonly {
+    readonly text: string
+    readonly metadata?: Readonly<Record<string, unknown>>
+  }[],
+): string[] {
+  return users
+    .slice(-3, -1)
+    .map((item) => previousUserText(item).slice(0, 500))
+    .filter((item) => item.length > 0)
+}
+
 const foreign = (editor: TextareaRenderable, text: string) =>
   ('completer' in editor.traits && editor.traits.completer === 'snippets') ||
   (editor.traits.capture ?? []).includes('navigate') ||
@@ -177,42 +235,17 @@ function mountAutocomplete(context: Plugin.Context) {
         },
       )
       const stopStream = rpc.events?.on('delta', (event) => {
-        const data = event.data as { streamID?: string; text?: string }
+        const data = event.data as { streamID?: string; text?: string; forks?: number[] }
         if (typeof data.streamID === 'string' && typeof data.text === 'string') {
-          controller.stream(data.streamID, data.text)
+          controller.stream(
+            data.streamID,
+            data.text,
+            Array.isArray(data.forks) ? data.forks : undefined,
+          )
         }
       })
-      const snapshot = (editor: TextareaRenderable | undefined): PromptSnapshot => {
-        const sessionID = footer.sessionID ?? ''
-        const messages = sessionID ? (context.data.session.message.list(sessionID) ?? []) : []
-        const reply = messages.findLast(
-          (message) =>
-            message.type === 'assistant' && message.content.some((part) => part.type === 'text'),
-        )
-        const latest = messages.findLast(
-          (message) => message.type === 'user' || message.type === 'assistant',
-        )
-        const user = messages.findLast((message) => message.type === 'user')
-        const situation =
-          reply?.type === 'assistant'
-            ? reply.content
-                .flatMap((part) => (part.type === 'text' ? [part.text] : []))
-                .join('\n')
-                .slice(-2000)
-            : ''
-        const text = editor?.plainText ?? ''
-        const idle = !sessionID || context.data.session.status(sessionID) === 'idle'
-        return {
-          scope: `${sessionID}:${reply?.id ?? 'home'}`,
-          sessionID,
-          situation,
-          // The question explains why the assistant wrote this reply.
-          previousUser: previousUserText(user),
-          text,
-          mode: text ? 'typing' : 'next',
-          eligible: eligible(editor, text, latest?.type === 'assistant' && idle),
-        }
-      }
+      const snapshot = (editor: TextareaRenderable | undefined): PromptSnapshot =>
+        buildPromptSnapshot(context, footer.sessionID ?? '', editor)
       const syncPlaceholder = (editor: TextareaRenderable | undefined, content: string) => {
         const text = editor?.plainText ?? ''
         // The placeholder must be removed rather than painted over, including
@@ -259,7 +292,7 @@ function mountAutocomplete(context: Plugin.Context) {
         }
         const suffix = controller.preview
         const chunk =
-          accept === 'word' ? (suffix.match(wordChunk)?.[0] ?? suffix) : controller.sentence
+          accept === 'word' ? (suffix.match(wordChunk)?.[0] ?? suffix) : controller.fragment
         editor.insertText(chunk)
         controller.accepted(editor.plainText)
         event.preventDefault()
