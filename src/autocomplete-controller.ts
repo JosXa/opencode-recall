@@ -51,11 +51,18 @@ type Candidate = {
 
 const trailingSpaces = / +$/u
 const leadingSpaces = /^ +/u
+const leadingClausePunct = /^[,;.!?]+\s*/u
+const trailingClausePunct = /[,;.!?]+$/u
 const wordBoundary = /\s/u
 const sentences = new Intl.Segmenter(undefined, { granularity: 'sentence' })
 
 function separatingSpace(text: string, prefix: string): boolean {
   return text.charAt(prefix.replace(trailingSpaces, '').length) === ' '
+}
+
+function trimTrailingPunctEnd(text: string, minEnd: number, end: number): number {
+  const punct = trailingClausePunct.exec(text.slice(minEnd, end))
+  return punct && end - punct[0].length > minEnd ? end - punct[0].length : end
 }
 
 function sameContext(previous: PromptSnapshot | undefined, state: PromptSnapshot): boolean {
@@ -201,19 +208,33 @@ export class AutocompleteController {
   }
 
   public get fragment(): string {
-    const sentenceText = this.sentence
     const state = this.#snapshot
     const candidate = this.#candidate
-    if (
-      !(sentenceText && state?.eligible && candidate && this.#compatible(state)) ||
-      candidate.mode !== 'typing' ||
-      candidate.forks.length === 0 ||
-      inListItem(candidate.text)
-    )
-      return sentenceText
-    const sentenceEnd = state.text.length + sentenceText.length
-    const nextFork = candidate.forks.find((fork) => fork > state.text.length && fork < sentenceEnd)
-    return nextFork === undefined ? sentenceText : candidate.text.slice(state.text.length, nextFork)
+    if (!(state?.eligible && candidate && this.#compatible(state))) return ''
+    if (candidate.mode !== 'typing' || inListItem(candidate.text)) return this.sentence
+    const start = state.text.length
+    const remaining = candidate.text.slice(start)
+    if (!remaining) return ''
+    const lead = leadingClausePunct.exec(remaining)?.[0].length ?? 0
+    const bodyStart = start + lead
+    const rawSentenceEnd = this.#sentenceEndAfter(candidate.text, bodyStart)
+    const sentenceEnd =
+      rawSentenceEnd < candidate.text.length
+        ? trimTrailingPunctEnd(candidate.text, bodyStart, rawSentenceEnd)
+        : rawSentenceEnd
+    const nextFork = candidate.forks.find((fork) => fork > bodyStart && fork < sentenceEnd)
+    const end = nextFork ?? sentenceEnd
+    return candidate.text.slice(start, end)
+  }
+
+  #sentenceEndAfter(text: string, from: number): number {
+    for (const part of sentences.segment(text)) {
+      const end = part.index + part.segment.trimEnd().length
+      if (end <= from || (end !== text.length && !wordBoundary.test(text.charAt(end)))) continue
+      if (end < text.length && text[end] !== '\n' && inListItem(text, end)) continue
+      return end
+    }
+    return text.length
   }
 
   #continuation(limit: number): string {

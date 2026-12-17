@@ -299,10 +299,14 @@ test('extractPartialContinuation decodes streaming JSON safely and ignores NONE 
   })
 })
 
-test('parseForks strips markers without double spaces and normalizeSuggestions exposes fork offsets', () => {
+test('parseForks strips markers without double spaces, shifts markers before punctuation, and exposes fork offsets', () => {
   expect(parseForks(' the tests ¦ and if they pass¦, commit¦ ')).toEqual({
     text: ' the tests and if they pass, commit',
     forks: [10, 27],
+  })
+  expect(parseForks(' in the handler,¦ what next.¦ Add tests.')).toEqual({
+    text: ' in the handler, what next. Add tests.',
+    forks: [15, 26],
   })
   expect(parseForks('¦leading and trailing¦')).toEqual({
     text: 'leading and trailing',
