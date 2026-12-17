@@ -114,10 +114,10 @@ Autocomplete is off by default. Turn it on in the server plugin registration
 ```jsonc
 {
   "plugins": [{
-    "package": "file:///path/to/opencode-recall/dist",
+    "package": "@josxa/opencode-recall",
     "options": {
       "autocomplete": true,
-      "autocompleteModel": "claude/sonnet-5#none"
+      "autocompleteModel": "anthropic/claude-sonnet-5#none"
     }
   }]
 }
@@ -126,13 +126,12 @@ Autocomplete is off by default. Turn it on in the server plugin registration
 `autocompleteModel` takes `provider/model` with an optional `#variant` (defaults to
 `openai/gpt-6-luna-fast` when unset). Recommended models:
 
-- **`claude/sonnet-5#none`** — best balance of wording quality and speed (no reasoning overhead).
-- **`claude/haiku-5.5#none`** — lowest latency when speed matters most.
+- **`anthropic/claude-sonnet-5#none`** — best balance of wording quality and speed (no reasoning overhead).
+- **`anthropic/claude-haiku-5-5#none`** — lowest latency when speed matters most.
 
-Typing suggestions go through a provider's `josxa.generate.<provider>` RPC when a
-plugin registers one, streaming `delta` events live into the prompt when supported
-(`claude-provider` streams SSE deltas via `josxa.generate.claude`). Other providers
-use OpenCode's stateless generation.
+Typing suggestions use OpenCode's stateless generation by default, or go through a
+provider plugin's `josxa.generate.<provider>` RPC when one is registered (streaming
+`delta` events live into the prompt when supported).
 
 Also register the same package in the TUI configuration (`cli.json`) so the
 prompt can show suggestions. The TUI follows the connected server: while the
@@ -380,7 +379,7 @@ Run `pnpm run eval:embeddings` to compare installed embedding models against the
 
 Recall creates the native OpenCode V2 `recall` agent and preserves settings in `agents.recall`. The plugin supplies its description, subagent mode, system prompt, and history permissions. Other agent settings, including `model` and `request`, stay under your control. If the configured model is unavailable, Recall removes that stale selection and lets OpenCode resolve its normal default model.
 
-For example, configure a fast, low-reasoning model for Recall independently of the parent agent. **`claude/haiku-5.5#low`** (or `litellm/claude-haiku-5.5#low`) is recommended for fast two-turn synthesis without overthinking:
+For example, configure a fast, low-reasoning model for Recall independently of the parent agent. **`anthropic/claude-haiku-5-5#low`** is recommended for fast two-turn synthesis without overthinking:
 
 ```jsonc
 // ~/.config/opencode/opencode.json
@@ -388,7 +387,7 @@ For example, configure a fast, low-reasoning model for Recall independently of t
   "$schema": "https://opencode.ai/config.json",
   "agents": {
     "recall": {
-      "model": "claude/haiku-5.5#low"
+      "model": "anthropic/claude-haiku-5-5#low"
     }
   }
 }
