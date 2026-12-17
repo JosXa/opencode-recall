@@ -67,7 +67,7 @@ const output = {
   properties: {
     text: { type: 'string' },
     continuations: { type: 'array', maxItems: 7, items: { type: 'string' } },
-    forks: { type: 'array', maxItems: 16, items: { type: 'number' } },
+    forks: { type: 'array', maxItems: 32, items: { type: 'number' } },
     notice: { type: 'string' },
     refined: { type: 'boolean' },
   },
@@ -85,7 +85,7 @@ export const Autocomplete = Rpc.define({
         properties: {
           streamID: { type: 'string' },
           text: { type: 'string' },
-          forks: { type: 'array', maxItems: 16, items: { type: 'number' } },
+          forks: { type: 'array', maxItems: 32, items: { type: 'number' } },
         },
         required: ['streamID', 'text'],
       },
