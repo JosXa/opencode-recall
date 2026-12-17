@@ -19,6 +19,8 @@ export interface SuggestInput {
   readonly sessionID: string
   readonly situation: string
   readonly previousUser?: string
+  readonly recentUsers?: readonly string[]
+  readonly directory?: string
   readonly text: string
   readonly mode: 'typing' | 'next'
   readonly streamID?: string
@@ -27,6 +29,7 @@ export interface SuggestInput {
 export interface SuggestOutput {
   readonly text: string
   readonly continuations?: readonly string[]
+  readonly forks?: readonly number[]
   readonly notice?: string
   readonly refined?: boolean
 }
@@ -39,6 +42,8 @@ export interface RefineInput extends SuggestInput {
 export interface WarmExamplesInput {
   readonly sessionID: string
   readonly text: string
+  readonly directory?: string
+  readonly situation?: string
 }
 
 const input = {
@@ -48,6 +53,8 @@ const input = {
     sessionID: { type: 'string' },
     situation: { type: 'string', maxLength: 2000 },
     previousUser: { type: 'string', maxLength: 1000 },
+    recentUsers: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 500 } },
+    directory: { type: 'string', maxLength: 500 },
     text: { type: 'string', maxLength: 4000 },
     mode: { type: 'string', enum: ['typing', 'next'] },
     streamID: { type: 'string' },
@@ -60,6 +67,7 @@ const output = {
   properties: {
     text: { type: 'string' },
     continuations: { type: 'array', maxItems: 7, items: { type: 'string' } },
+    forks: { type: 'array', maxItems: 16, items: { type: 'number' } },
     notice: { type: 'string' },
     refined: { type: 'boolean' },
   },
@@ -77,6 +85,7 @@ export const Autocomplete = Rpc.define({
         properties: {
           streamID: { type: 'string' },
           text: { type: 'string' },
+          forks: { type: 'array', maxItems: 16, items: { type: 'number' } },
         },
         required: ['streamID', 'text'],
       },
@@ -99,6 +108,8 @@ export const Autocomplete = Rpc.define({
         properties: {
           sessionID: { type: 'string' },
           text: { type: 'string', maxLength: 4000 },
+          directory: { type: 'string', maxLength: 500 },
+          situation: { type: 'string', maxLength: 2000 },
         },
         required: ['sessionID', 'text'],
       },

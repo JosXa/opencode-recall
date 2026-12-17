@@ -162,6 +162,47 @@ export class LexicalIndex {
     return this.#fuseAndProject(partRows, sessionRows, options.limit)
   }
 
+  public searchUserPrefix(query: string, options: SearchOptions): SearchRow[] {
+    const match = buildUserPrefixMatch(query)
+    if (match.length === 0) return []
+    const filters: Filters = {
+      ...(options.sessionIds === undefined ? {} : { sessionIds: options.sessionIds }),
+      ...(options.after === undefined ? {} : { after: options.after }),
+      ...(options.before === undefined ? {} : { before: options.before }),
+      ...(options.directory === undefined ? {} : { directory: options.directory }),
+      ...(options.excludeSessionIds === undefined
+        ? {}
+        : { excludeSessionIds: options.excludeSessionIds }),
+      ...(options.onlySessionId === undefined ? {} : { onlySessionId: options.onlySessionId }),
+    }
+    const params: (string | number)[] = [match]
+    const where = buildFilterClauses(this.#db, filters, params, 'pm')
+    params.push(options.limit)
+    const rows = this.#db
+      .query<LexicalPartRow, (string | number)[]>(`
+        select
+          pm.part_id as partId,
+          pm.session_id as sessionId,
+          pm.session_title as sessionTitle,
+          pm.directory as directory,
+          pm.message_id as messageId,
+          pm.role as role,
+          pm.time_created as timeCreated,
+          pm.source as source,
+          lex_part_fts.text as text,
+          bm25(lex_part_fts, 1.0, 4.0) as bm25
+        from lex_part_fts
+        join lex_part_meta pm on pm.rowid = lex_part_fts.rowid
+        where lex_part_fts match ?
+          and pm.role = 'user' and pm.source = 'text'
+          ${where}
+        order by bm25
+        limit ?
+      `)
+      .all(...params)
+    return rows.map((row) => ({ ...rowToSearchRow(row, 'text'), score: 0.55 }))
+  }
+
   public sessionParts(sessionId: string, maxChars: number): SessionPart[] {
     return this.#db
       .query<SessionPart, [number, string]>(`
@@ -730,6 +771,18 @@ function buildMatchQuery(query: string, all: boolean): string {
   }
   const groups = terms.map((term) => matchSpellings(term, all))
   return groups.join(all ? ' AND ' : ' OR ')
+}
+
+function buildUserPrefixMatch(query: string): string {
+  const terms = query
+    .normalize('NFC')
+    .toLowerCase()
+    .split(TOKEN_SPLIT)
+    .map((term) => term.trim())
+    .filter((term) => term.length >= MIN_TERM_LENGTH)
+    .slice(0, 6)
+  if (terms.length === 0) return ''
+  return terms.map((term, index) => matchSpellings(term, index === terms.length - 1)).join(' AND ')
 }
 
 function matchSpellings(term: string, all: boolean): string {

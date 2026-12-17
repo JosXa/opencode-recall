@@ -126,46 +126,59 @@ export class HistorySources {
     prefix: string,
     sessionID: string,
     provider: EmbeddingProvider,
+    context: {
+      readonly directory?: string | undefined
+      readonly situation?: string | undefined
+    } = {},
   ): Promise<PromptExample[]> {
-    if (!prefix.trim()) return []
-    // Match the human's partial prompt against earlier human prompt prefixes.
-    const result = await this.search(
-      prefix,
-      {
-        limit: 40,
-        excludeSubagents: true,
-        excludeSessionIds: [sessionID],
-        before: Date.now() - 30_000,
-        role: 'user',
-        keywordBoost: false,
-      },
-      { semantic: true, lexical: false, sync: false, excludeAutomations: true },
-      provider,
-    )
-    // Autocomplete must retry semantic retrieval after a provider recovers.
-    // The history tools can use lexical fallback; don't cache it as a match here.
-    if (result.notice) throw new Error(result.notice)
-    const examples: PromptExample[] = []
-    const seen = new Set<string>()
-    for (const row of result.rows) {
-      if (
-        row.role !== 'user' ||
-        row.source === 'session-title' ||
-        automationDirectory.test(`${row.directory}/`)
-      )
-        continue
-      const source =
-        this.#sources.find((candidate) => candidate.id === row.sourceId) ?? this.#sources[0]
-      if (!source) continue
-      const prompt = this.#entry(source).history.humanPrompt(row.messageId)
-      if (!prompt || seen.has(prompt)) continue
-      seen.add(prompt)
-      examples.push({
-        prompt: prompt.slice(0, 600),
-      })
-      if (examples.length === 5) break
+    const trimmedPrefix = prefix.trim()
+    if (!trimmedPrefix) return []
+    const available = this.#available()
+    if (available.length === 0) return []
+    const situationTail = (context.situation ?? '').replaceAll(/\s+/gu, ' ').trim().slice(-256)
+    const texts = situationTail.length >= 24 ? [trimmedPrefix, situationTail] : [trimmedPrefix]
+    const [prefixVector, situationVector] = await provider.embed(texts).catch((error: unknown) => {
+      throw new Error(LEXICAL_FALLBACK_NOTICE, { cause: error })
+    })
+    const now = Date.now()
+    const baseOptions: SearchOptions = {
+      limit: 40,
+      excludeSubagents: true,
+      excludeSessionIds: [sessionID],
+      before: now - 30_000,
+      keywordBoost: false,
     }
-    return examples
+    const score = makeExampleScorer(trimmedPrefix.toLowerCase(), context.directory, now)
+    const prefixScored = new Map<string, number>()
+    const situationScored = new Map<string, number>()
+    for (const entry of available) {
+      const scoped = searchScope(entry, baseOptions, true)
+      if (scoped === undefined) continue
+      const index = this.#index(entry)
+      collectPrefixExamples(
+        entry,
+        index,
+        trimmedPrefix,
+        scoped,
+        provider.model,
+        prefixVector,
+        score,
+        prefixScored,
+      )
+      if (situationVector !== undefined) {
+        collectSituationExamples(
+          entry,
+          index,
+          situationTail,
+          scoped,
+          provider.model,
+          situationVector,
+          score,
+          situationScored,
+        )
+      }
+    }
+    return mergePromptExamples(prefixScored, situationScored)
   }
 
   public async search(
@@ -587,4 +600,117 @@ function combineSync(results: readonly SyncResult[]): SyncResult {
     deletedRows: results.reduce((total, result) => total + result.deletedRows, 0),
     lockAcquired: results.every((result) => result.lockAcquired),
   }
+}
+
+type ExampleScorer = (
+  prompt: string,
+  base: number,
+  directory: string,
+  timeCreated: number,
+) => number
+
+function makeExampleScorer(
+  prefixLow: string,
+  targetDirectory: string | undefined,
+  now: number,
+): ExampleScorer {
+  return (prompt, base, directory, timeCreated) => {
+    const exactPrefix = prompt.toLowerCase().startsWith(prefixLow) ? 0.3 : 0
+    const sameDir = targetDirectory !== undefined && directory === targetDirectory ? 0.08 : 0
+    const ageDays = Math.max(0, (now - timeCreated) / 86_400_000)
+    return base + exactPrefix + sameDir + 0.06 * Math.exp(-ageDays / 30)
+  }
+}
+
+function recordExample(map: Map<string, number>, prompt: string, score: number): void {
+  const existing = map.get(prompt)
+  if (existing === undefined || score > existing) map.set(prompt, score)
+}
+
+const SITUATION_WINDOW_MS = 90 * 86_400_000
+
+function collectPrefixExamples(
+  entry: OpenSource,
+  index: RecallSidecarIndex,
+  prefix: string,
+  scoped: SearchOptions,
+  model: string,
+  vector: Float32Array | undefined,
+  score: ExampleScorer,
+  target: Map<string, number>,
+): void {
+  const vecRows =
+    vector === undefined
+      ? []
+      : index.searchWithEmbedding(prefix, { ...scoped, role: 'user' }, model, vector).slice(0, 25)
+  const lexRows = index.lexicalUserPrefix(prefix, { ...scoped, limit: 15 })
+  for (const row of [...vecRows, ...lexRows]) {
+    if (
+      row.role !== 'user' ||
+      row.source === 'session-title' ||
+      automationDirectory.test(`${row.directory}/`)
+    )
+      continue
+    const prompt = entry.history.humanPrompt(row.messageId)
+    if (prompt)
+      recordExample(target, prompt, score(prompt, row.score ?? 0.5, row.directory, row.timeCreated))
+  }
+}
+
+function collectSituationExamples(
+  entry: OpenSource,
+  index: RecallSidecarIndex,
+  situationTail: string,
+  scoped: SearchOptions,
+  model: string,
+  vector: Float32Array,
+  score: ExampleScorer,
+  target: Map<string, number>,
+): void {
+  const after = (scoped.before ?? Date.now()) - SITUATION_WINDOW_MS
+  if ((index.newestActivity(undefined) ?? 0) < after) return
+  const rows = index
+    .searchWithEmbedding(
+      situationTail,
+      { ...scoped, after, limit: 20, role: 'assistant' },
+      model,
+      vector,
+    )
+    .slice(0, 15)
+  let collected = 0
+  for (const row of rows) {
+    if (
+      (row.score ?? 0) < 0.45 ||
+      row.source === 'session-title' ||
+      automationDirectory.test(`${row.directory}/`)
+    )
+      continue
+    const prompt = entry.history.followingHumanPrompt(row.sessionId, row.messageId)
+    if (!prompt) continue
+    recordExample(target, prompt, score(prompt, row.score ?? 0, row.directory, row.timeCreated))
+    collected += 1
+    if (collected >= 8) break
+  }
+}
+
+function mergePromptExamples(
+  prefixScored: ReadonlyMap<string, number>,
+  situationScored: ReadonlyMap<string, number>,
+): PromptExample[] {
+  const topPrefix = [...prefixScored.entries()].sort((left, right) => right[1] - left[1])
+  const topSituation = [...situationScored.entries()].sort((left, right) => right[1] - left[1])
+  const ordered = [
+    ...topPrefix.slice(0, 7).map(([prompt]) => prompt),
+    ...topSituation.map(([prompt]) => prompt),
+    ...topPrefix.slice(7).map(([prompt]) => prompt),
+  ]
+  const seen = new Set<string>()
+  const examples: PromptExample[] = []
+  for (const prompt of ordered) {
+    if (examples.length >= 10) break
+    if (seen.has(prompt)) continue
+    seen.add(prompt)
+    examples.push({ prompt: prompt.slice(0, 400) })
+  }
+  return examples
 }

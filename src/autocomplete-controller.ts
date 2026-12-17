@@ -44,6 +44,7 @@ type Candidate = {
   mode: SuggestInput['mode']
   text: string
   ends: readonly number[]
+  forks: readonly number[]
   separator: boolean
   refined: boolean
 }
@@ -87,6 +88,7 @@ function rebaseCandidate(candidate: Candidate, from: string, to: string): Candid
     ...candidate,
     text,
     ends: candidate.ends.map((end) => (end > from.length ? end + delta : end)),
+    forks: candidate.forks.map((fork) => (fork > from.length ? fork + delta : fork)),
   }
 }
 
@@ -98,6 +100,10 @@ function requestInput(state: PromptSnapshot): SuggestInput {
     sessionID: state.sessionID,
     situation: state.situation,
     previousUser: state.previousUser ?? '',
+    ...(state.recentUsers && state.recentUsers.length > 0
+      ? { recentUsers: state.recentUsers }
+      : {}),
+    ...(state.directory ? { directory: state.directory } : {}),
     text: state.text,
     mode: state.mode,
   }
@@ -116,6 +122,7 @@ function makeCandidate(
     mode: state.mode,
     text: chunks.join(''),
     ends: chunks.map((_chunk, index) => chunks.slice(0, index + 1).join('').length),
+    forks: result.forks ?? [],
     separator,
     refined: result.refined === true,
   }
@@ -193,6 +200,22 @@ export class AutocompleteController {
     return this.#continuation(1)
   }
 
+  public get fragment(): string {
+    const sentenceText = this.sentence
+    const state = this.#snapshot
+    const candidate = this.#candidate
+    if (
+      !(sentenceText && state?.eligible && candidate && this.#compatible(state)) ||
+      candidate.mode !== 'typing' ||
+      candidate.forks.length === 0 ||
+      inListItem(candidate.text)
+    )
+      return sentenceText
+    const sentenceEnd = state.text.length + sentenceText.length
+    const nextFork = candidate.forks.find((fork) => fork > state.text.length && fork < sentenceEnd)
+    return nextFork === undefined ? sentenceText : candidate.text.slice(state.text.length, nextFork)
+  }
+
   #continuation(limit: number): string {
     const state = this.#snapshot
     const candidate = this.#candidate
@@ -258,7 +281,7 @@ export class AutocompleteController {
     this.#changed()
   }
 
-  public stream(streamID: string, text: string): void {
+  public stream(streamID: string, text: string, forks?: readonly number[]): void {
     if (
       !(text && this.#pending) ||
       this.#pending.signal.aborted ||
@@ -269,7 +292,7 @@ export class AutocompleteController {
       return
     const current = this.#snapshot
     const candidate = rebaseCandidate(
-      makeCandidate(this.#pendingState, { text, refined: true }),
+      makeCandidate(this.#pendingState, { text, ...(forks ? { forks } : {}), refined: true }),
       this.#pendingState.text,
       current.text,
     )
@@ -297,7 +320,12 @@ export class AutocompleteController {
     this.#lastWarmedPrefix = prefix
     this.#lastWarmedAt = now
     void this.#warmExamples(
-      { sessionID: state.sessionID, text: state.text },
+      {
+        sessionID: state.sessionID,
+        text: state.text,
+        ...(state.directory ? { directory: state.directory } : {}),
+        ...(state.situation ? { situation: state.situation } : {}),
+      },
       controller.signal,
     ).catch(() => undefined)
   }
@@ -504,6 +532,7 @@ export class AutocompleteController {
       ...next,
       mode: current.mode,
       ends: [...current.ends, ...next.ends],
+      forks: [...current.forks, ...next.forks],
       // Preserve the original separator while later chunks are still unaccepted.
       separator: this.#snapshot?.text === prefix ? next.separator : current.separator,
       refined: current.refined,

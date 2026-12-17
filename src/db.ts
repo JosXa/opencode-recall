@@ -718,6 +718,39 @@ export class HistoryDatabase {
     return isHumanPrompt(text) ? text : undefined
   }
 
+  public followingHumanPrompt(sessionId: string, assistantMessageId: string): string | undefined {
+    const hasNative =
+      this.#db.query("select 1 from main.sqlite_master where name = 'session_message'").get() !==
+      null
+    if (hasNative) {
+      const seqRow = this.#db
+        .query<{ seq: number }, [string]>('select seq from main.session_message where id = ?')
+        .get(assistantMessageId)
+      if (seqRow) {
+        const next = this.#db
+          .query<{ id: string }, [string, number]>(`
+            select id from main.session_message
+            where session_id = ? and type = 'user' and seq > ?
+            order by seq asc limit 1
+          `)
+          .get(sessionId, seqRow.seq)
+        return next ? this.humanPrompt(next.id) : undefined
+      }
+    }
+    const timeRow = this.#db
+      .query<{ time: number }, [string]>('select time_created as time from message where id = ?')
+      .get(assistantMessageId)
+    if (!timeRow) return undefined
+    const next = this.#db
+      .query<{ id: string }, [string, number]>(`
+        select id from message
+        where session_id = ? and json_extract(data, '$.role') = 'user' and time_created > ?
+        order by time_created asc, id asc limit 1
+      `)
+      .get(sessionId, timeRow.time)
+    return next ? this.humanPrompt(next.id) : undefined
+  }
+
   public readWindow(anchorMessageId: string, options: ReadOptions): WindowRows {
     // Rank only the anchor session; ranking all history makes each preview scale
     // with every conversation in the database instead of the selected one.
