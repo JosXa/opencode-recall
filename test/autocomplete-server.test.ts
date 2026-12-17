@@ -510,7 +510,17 @@ test('readRepoAgentsMd handles worktree .git files, excludes symlinked global co
   }
 })
 
-test('superseded drafts cancel retrieval; disposal bounds and cancels remaining workers', async () => {
+test('reload drops a pending next prompt even when the host rejects generation with an interruption', async () => {
+  const h = await harness()
+  const generation = Promise.withResolvers<{ text: string }>()
+  h.next.mockReturnValueOnce(generation.promise)
+  const pending = h.suggest({ ...input, text: '', mode: 'next' }, call())
+  await h.stop()
+  generation.reject(new Error('All fibers interrupted without error'))
+  await expect(pending).resolves.toEqual({ text: '' })
+})
+
+test('superseded callers cancel retrieval; eviction and reload finish live requests without generation', async () => {
   const h = await harness()
   const signals: AbortSignal[] = []
   vi.mocked(executeNodeWorker).mockImplementation((_directory, _request, signal) => {
@@ -522,11 +532,18 @@ test('superseded drafts cancel retrieval; disposal bounds and cancels remaining 
   const superseded = h.refine(input, call(controller.signal))
   controller.abort()
   await expect(superseded).rejects.toThrow()
-  const results = Promise.allSettled(Array.from({ length: 9 }, (_, index) => h.refine({ ...input, sessionID: `ses_${index}` }, call())))
+  const evicted = h.warmExamples({ sessionID: 'ses_warm', text: input.text }, call())
+  const results = Promise.all(Array.from({ length: 8 }, (_, index) => h.refine({ ...input, sessionID: `ses_${index}` }, call())))
   expect(signals[1]?.aborted).toBe(true)
+  await expect(evicted).resolves.toEqual({ ready: false })
+  const warm = h.warmExamples({ sessionID: 'ses_1', text: input.text }, call())
+  const suggestion = h.suggest(input, call())
   await h.stop()
   expect(signals.every(signal => signal.aborted)).toBe(true)
-  expect((await results).every(result => result.status === 'rejected')).toBe(true)
+  await expect(warm).resolves.toEqual({ ready: false })
+  await expect(suggestion).resolves.toEqual({ text: '' })
+  await expect(results).resolves.toEqual(Array(8).fill({ text: '' }))
+  expect(h.generate).not.toHaveBeenCalled()
   expect(h.dispose).toHaveBeenCalledOnce()
   expect(h.formattingDispose).toHaveBeenCalledOnce()
   expect(h.hookDispose).toHaveBeenCalledOnce()
