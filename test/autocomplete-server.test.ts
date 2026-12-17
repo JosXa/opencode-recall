@@ -1,12 +1,17 @@
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Model, type Plugin, Provider } from '@opencode/plugin'
 import { afterEach, expect, test, vi } from 'vitest'
 import { autocompleteFormat, autocompleteVariant } from '../src/autocomplete-format.js'
 import {
+  endsWithSentenceTerminator,
   extractPartialContinuation,
   normalizePartialSuggestion,
   normalizeSuggestions,
   parseForks,
   registerAutocomplete,
+  typingUserPrompt,
 } from '../src/autocomplete.js'
 import type {
   RefineInput,
@@ -15,6 +20,7 @@ import type {
   WarmExamplesInput,
 } from '../src/autocomplete-rpc.js'
 import { executeNodeWorker } from '../src/node-worker-client.js'
+import { clearRepoAgentsCache, readRepoAgentsMd } from '../src/repo-agents.js'
 
 const examples = [{ prompt: '#review then commit' }]
 vi.mock('../src/node-worker-client.js', () => ({ executeNodeWorker: vi.fn() }))
@@ -66,6 +72,7 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
   })
   const dispose = vi.fn()
   const providerText = vi.fn(unavailable)
+  const providerTextWithSystem = vi.fn(unavailable)
   const providerDeltaHandlers: Array<(event: { data: { streamID: string; delta: string } }) => void> = []
   const emittedDeltas: Array<{ streamID: string; text: string }> = []
   const rpcIDs: string[] = []
@@ -73,6 +80,7 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
     rpcIDs.push(definition.id)
     return {
       text: providerText,
+      textWithSystem: providerTextWithSystem,
       events: {
         on: (_name: string, handler: (event: { data: { streamID: string; delta: string } }) => void) => {
           providerDeltaHandlers.push(handler)
@@ -110,7 +118,7 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
   const emitProviderDelta = (streamID: string, delta: string) => {
     for (const handler of providerDeltaHandlers) handler({ data: { streamID, delta } })
   }
-  return { ...handlers, generate, next, dispose, stop, model, requests, httpHook, providerText, rpcIDs,
+  return { ...handlers, generate, next, dispose, stop, model, requests, httpHook, providerText, providerTextWithSystem, rpcIDs,
     emitProviderDelta, emittedDeltas, replay: () => transform(editor), formattingDispose, hookDispose }
 }
 const input: SuggestInput = { sessionID: 'ses_current', situation: 'Tests pass', text: 'run ', mode: 'typing' }
@@ -199,8 +207,8 @@ test('a configured variant carries into the schema variant', async () => {
       id: autocompleteVariant, settings: { reasoningEffort: 'low' }, body: { text: { format: autocompleteFormat } },
     })
     await h.suggest(input, call())
-    expect(h.providerText).toHaveBeenCalledWith(
-      { model: { id: 'gpt-6-luna-fast', variant: 'low' }, prompt: expect.any(String) }, expect.anything())
+    expect(h.providerTextWithSystem).toHaveBeenCalledWith(
+      { model: { id: 'gpt-6-luna-fast', variant: 'low' }, prompt: expect.any(String), system: expect.any(String) }, expect.anything())
     expect(h.generate.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
       model: { providerID: 'openai', id: 'gpt-6-luna-fast', variant: autocompleteVariant },
     }))
@@ -211,7 +219,7 @@ test('a provider generation RPC replaces stateless generation and streams deltas
   const h = await harness('@opencode/ai/providers/anthropic', { autocompleteModel: 'claude/sonnet-5.5#low' })
   try {
     expect(h.rpcIDs).toEqual(['josxa.generate.claude'])
-    h.providerText.mockImplementationOnce(async (request?: { streamID?: string }) => {
+    h.providerTextWithSystem.mockImplementationOnce(async (request?: { streamID?: string }) => {
       if (request?.streamID) {
         h.emitProviderDelta(request.streamID, '{"continuation":"the ')
         h.emitProviderDelta(request.streamID, 'tests"}')
@@ -226,13 +234,41 @@ test('a provider generation RPC replaces stateless generation and streams deltas
       { streamID: 'client_1', text: 'run the' },
       { streamID: 'client_1', text: 'run the tests' },
     ])
-    expect(h.providerText).toHaveBeenCalledWith(
-      { model: { id: 'sonnet-5.5', variant: 'low' }, prompt: expect.stringContaining('run '), streamID: expect.any(String) },
+    expect(h.providerTextWithSystem).toHaveBeenCalledWith(
+      {
+        model: { id: 'sonnet-5.5', variant: 'low' },
+        prompt: expect.stringContaining('run '),
+        system: expect.any(String),
+        streamID: expect.any(String),
+      },
       expect.anything(),
     )
-    h.providerText.mockResolvedValueOnce({ text: '', error: 'Claude 429: rate limited' })
+    h.providerTextWithSystem.mockResolvedValueOnce({ text: '', error: 'Claude 429: rate limited' })
     expect(await h.suggest(input, call())).toEqual({ type: 'generation', message: 'Claude 429: rate limited', data: null })
     expect(h.generate).not.toHaveBeenCalled()
+  } finally { await h.stop() }
+})
+
+test('older provider RPC lacking textWithSystem falls back to combined prompt on text', async () => {
+  const h = await harness('@opencode/ai/providers/anthropic', { autocompleteModel: 'claude/sonnet-5.5#none' })
+  try {
+    h.providerTextWithSystem.mockRejectedValueOnce({
+      type: 'rpc.method_not_found',
+      message: 'Unknown RPC method: josxa.generate.claude.textWithSystem',
+    })
+    h.providerText.mockResolvedValue({ text: '{"continuation":"the tests"}' })
+    expect(await h.suggest(input, call())).toEqual({ text: 'run the tests', refined: true })
+    expect(h.providerTextWithSystem).toHaveBeenCalledTimes(1)
+    expect(h.providerText).toHaveBeenCalledWith(
+      {
+        model: { id: 'sonnet-5.5', variant: 'none' },
+        prompt: expect.stringContaining('Complete the human utterance'),
+      },
+      expect.anything(),
+    )
+    expect(await h.suggest(input, call())).toEqual({ text: 'run the tests', refined: true })
+    expect(h.providerTextWithSystem).toHaveBeenCalledTimes(1)
+    expect(h.providerText).toHaveBeenCalledTimes(2)
   } finally { await h.stop() }
 })
 
@@ -318,6 +354,87 @@ test('parseForks strips markers without double spaces, shifts markers before pun
   )
   expect(out.text).toBe('run the tests and if they pass, commit and push.')
   expect(out.forks).toEqual([13, 30])
+})
+
+test('endsWithSentenceTerminator detects finished sentences while ignoring ellipses, paths, versions, abbreviations, and URLs', () => {
+  expect(endsWithSentenceTerminator('fill that in, no details. ')).toBe(true)
+  expect(endsWithSentenceTerminator('fill that in, no details.')).toBe(true)
+  expect(endsWithSentenceTerminator('check the logs! ')).toBe(true)
+  expect(endsWithSentenceTerminator('did it pass?')).toBe(true)
+  expect(endsWithSentenceTerminator('I tuned ...')).toBe(false)
+  expect(endsWithSentenceTerminator('I tuned ... ')).toBe(false)
+  expect(endsWithSentenceTerminator('open src/autocomplete.')).toBe(false)
+  expect(endsWithSentenceTerminator('package.')).toBe(false)
+  expect(endsWithSentenceTerminator('bump to 2.4.')).toBe(false)
+  expect(endsWithSentenceTerminator('for example e.g. ')).toBe(false)
+  expect(endsWithSentenceTerminator('open https://example.com?')).toBe(false)
+  expect(
+    typingUserPrompt({ ...input, text: 'fill that in, no details. ' }, examples),
+  ).toContain('start a brand-new, standalone, capitalized sentence')
+  const gapInput = { ...input, text: 'fill that in, no details.' }
+  expect(normalizeSuggestions('{"continuation":"Keep it short¦ and casual."}', gapInput)).toEqual({
+    text: 'fill that in, no details. Keep it short and casual.',
+    forks: [39],
+  })
+  expect(normalizePartialSuggestion('Keep it short¦ and casual', gapInput)).toEqual({
+    text: 'fill that in, no details. Keep it short and casual',
+    forks: [39],
+  })
+})
+
+test('readRepoAgentsMd handles worktree .git files, excludes symlinked global config, preserves nested rules over large roots, and refreshes after TTL', async () => {
+  clearRepoAgentsCache()
+  vi.useFakeTimers()
+  const root = mkdtempSync(join(tmpdir(), 'recall-repo-agents-'))
+  try {
+    const globalConfig = join(root, 'global-opencode')
+    const outer = join(root, 'outer')
+    const worktree = join(outer, 'my-worktree')
+    const nested = join(worktree, 'packages', 'sub')
+    const symlinkRepo = join(root, 'symlink-repo')
+    mkdirSync(globalConfig, { recursive: true })
+    mkdirSync(nested, { recursive: true })
+    mkdirSync(join(symlinkRepo, '.git'), { recursive: true })
+    writeFileSync(join(globalConfig, 'AGENTS.md'), 'GLOBAL SECRET RULE')
+    writeFileSync(join(outer, 'AGENTS.md'), 'OUTER SHOULD NOT BE READ')
+    writeFileSync(join(worktree, '.git'), 'gitdir: ../bare/worktrees/my-worktree\n')
+    writeFileSync(join(worktree, 'AGENTS.md'), `ROOT_HEADER ${'x'.repeat(13_000)}`)
+    writeFileSync(join(nested, 'AGENTS.md'), 'Subpackage rule.')
+    symlinkSync(join(globalConfig, 'AGENTS.md'), join(symlinkRepo, 'AGENTS.md'))
+    vi.stubEnv('OPENCODE_CONFIG_DIR', globalConfig)
+
+    const loaded = readRepoAgentsMd(nested)
+    expect(loaded).toBeDefined()
+    expect(loaded).toContain('ROOT_HEADER')
+    expect(loaded).toContain('Subpackage rule.')
+    expect(loaded?.indexOf('ROOT_HEADER')).toBeLessThan(loaded?.indexOf('Subpackage rule.') ?? -1)
+    expect(loaded).not.toContain('OUTER SHOULD NOT BE READ')
+    expect(readRepoAgentsMd(outer)).toBeUndefined()
+    expect(readRepoAgentsMd(globalConfig)).toBeUndefined()
+    expect(readRepoAgentsMd(symlinkRepo)).toBeUndefined()
+
+    const h = await harness('@opencode/ai/providers/anthropic', { autocompleteModel: 'claude/sonnet-5.5#none' })
+    try {
+      h.providerTextWithSystem.mockResolvedValueOnce({ text: '{"continuation":"ai:check"}' })
+      await h.suggest({ ...input, directory: nested }, call())
+      expect(h.providerTextWithSystem).toHaveBeenCalledWith(
+        expect.objectContaining({ system: expect.stringContaining('Subpackage rule.') }),
+        expect.anything(),
+      )
+    } finally {
+      await h.stop()
+    }
+
+    writeFileSync(join(nested, 'AGENTS.md'), 'Updated subpackage rule.')
+    expect(readRepoAgentsMd(nested)).toContain('Subpackage rule.')
+    vi.advanceTimersByTime(31_000)
+    expect(readRepoAgentsMd(nested)).toContain('Updated subpackage rule.')
+  } finally {
+    vi.unstubAllEnvs()
+    vi.useRealTimers()
+    clearRepoAgentsCache()
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('superseded drafts cancel retrieval; disposal bounds and cancels remaining workers', async () => {
