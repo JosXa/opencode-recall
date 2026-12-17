@@ -88,7 +88,7 @@ export function parseForks(raw: string): {
   }
   return {
     text,
-    forks: forks.filter((position) => position > 0 && position < text.length).slice(0, 16),
+    forks: forks.filter((position) => position > 0 && position < text.length).slice(0, 32),
   }
 }
 
@@ -108,7 +108,7 @@ export function suggestionPrompt(input: SuggestInput, examples: readonly PromptE
     'Aim for about 40 words total, 72 maximum. In prose, use two to three short sentences for a review, explanation or implementation request.',
     ...(input.mode === 'typing'
       ? [
-          `In prose continuations, insert the fork marker ${FORK_MARKER} directly before the space or punctuation where a new idea, clause, or follow-up action starts so the user can accept one fragment at a time (e.g. " the tests${FORK_MARKER} and if they pass${FORK_MARKER}, commit and push."). Never add extra spaces around ${FORK_MARKER}, and never place ${FORK_MARKER} at the start, at the end, or in list items.`,
+          `In prose continuations, liberally insert the fork marker ${FORK_MARKER} at EVERY point where the user might reasonably steer differently — before conjunctions, prepositional phrases, modifiers, targets, conditions, or follow-up actions (typically every 3 to 6 words). Place ${FORK_MARKER} directly before the space or punctuation that starts the next fragment, with no extra spaces around ${FORK_MARKER}, and never at the start, end, or in list items. Examples: " the tests${FORK_MARKER} in opencode-recall${FORK_MARKER} and if they pass${FORK_MARKER}, commit${FORK_MARKER} and push${FORK_MARKER} to main." or " why the deploy${FORK_MARKER} to staging${FORK_MARKER} is failing${FORK_MARKER} after the last merge${FORK_MARKER} and check the pod logs."`,
         ]
       : []),
     input.mode === 'typing'
