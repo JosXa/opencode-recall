@@ -131,7 +131,9 @@ Autocomplete is off by default. Turn it on in the server plugin registration
 
 Typing suggestions use OpenCode's stateless generation by default, or go through a
 provider plugin's `josxa.generate.<provider>` RPC when one is registered (streaming
-`delta` events live into the prompt when supported).
+`delta` events live into the prompt and caching the static system prefix plus the
+current repository's `AGENTS.md` files up to `.git`, never global `AGENTS.md`, when
+supported).
 
 Also register the same package in the TUI configuration (`cli.json`) so the
 prompt can show suggestions. The TUI follows the connected server: while the

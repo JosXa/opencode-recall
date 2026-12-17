@@ -3,6 +3,12 @@ import { Rpc } from '@opencode/plugin/rpc'
 export const isRpcUnavailable = (error: unknown): boolean =>
   typeof error === 'object' && error !== null && 'type' in error && error.type === 'rpc.unavailable'
 
+export const isRpcMethodNotFound = (error: unknown): boolean =>
+  typeof error === 'object' &&
+  error !== null &&
+  'type' in error &&
+  error.type === 'rpc.method_not_found'
+
 export function autocompleteErrorMessage(error: unknown): string {
   // The native RPC client rejects with serialized objects rather than Error instances.
   if (typeof error === 'object' && error !== null) {
@@ -163,6 +169,28 @@ export const ProviderGeneration = (providerID: string) =>
             streamID: { type: 'string' },
           },
           required: ['model', 'prompt'],
+        },
+        output: {
+          type: 'object',
+          properties: { text: { type: 'string' }, error: { type: 'string' } },
+          required: ['text'],
+        },
+      },
+      textWithSystem: {
+        input: {
+          type: 'object',
+          properties: {
+            model: {
+              type: 'object',
+              properties: { id: { type: 'string' }, variant: { type: 'string' } },
+              required: ['id'],
+            },
+            system: { type: 'string' },
+            prompt: { type: 'string' },
+            maxTokens: { type: 'number' },
+            streamID: { type: 'string' },
+          },
+          required: ['model', 'system', 'prompt'],
         },
         output: {
           type: 'object',
