@@ -452,8 +452,9 @@ export async function registerAutocomplete(
   const lifetime = new AbortController()
   const examples = new Map<string, { prefix: string; matches: PromptExample[] }>()
   const situationExamples = new Map<string, PromptExample[]>()
-  const jobs = new Map<AbortController, Promise<PromptExample[]>>()
-  const inFlight = new Map<string, Promise<PromptExample[]>>()
+  type ExampleLookup = Promise<PromptExample[] | undefined>
+  const jobs = new Map<AbortController, ExampleLookup>()
+  const inFlight = new Map<string, ExampleLookup>()
   let revision = 0
   let warming: Promise<string> | undefined
   let notice: string | undefined
@@ -506,7 +507,7 @@ export async function registerAutocomplete(
     sessionID: string,
     requestSignal: AbortSignal,
     onResult: (matches: PromptExample[]) => PromptExample[],
-  ): Promise<PromptExample[]> => {
+  ): ExampleLookup => {
     const pending = inFlight.get(flightKey)
     if (pending !== undefined) return pending
     const controller = new AbortController()
@@ -518,7 +519,7 @@ export async function registerAutocomplete(
         return onResult(JSON.parse(text) as PromptExample[])
       })
       .catch((error: unknown) => {
-        signal.throwIfAborted()
+        if (signal.aborted) return undefined
         notice = `Recall history: ${error instanceof Error ? error.message : String(error)}`
         return []
       })
@@ -537,7 +538,7 @@ export async function registerAutocomplete(
       readonly situation?: string
     },
     requestSignal: AbortSignal,
-  ): Promise<PromptExample[]> => {
+  ): ExampleLookup => {
     const sitKey = situationCacheKey(input.sessionID, input.situation)
     if (sitKey === undefined) return Promise.resolve([])
     const cached = situationExamples.get(sitKey)
@@ -809,9 +810,35 @@ export async function registerAutocomplete(
         .map((pending) => pending.prompt),
     )
   })
-  const failure = (error: unknown, signal: AbortSignal) => {
-    if (signal.aborted) throw error
-    return error instanceof Error ? error.message : String(error)
+  const runSuggestion = async <T>(
+    request: AbortSignal,
+    run: (signal: AbortSignal) => Promise<SuggestOutput>,
+    generationError: (message: string) => T,
+  ) => {
+    try {
+      return await run(AbortSignal.any([lifetime.signal, request]))
+    } catch (error) {
+      if (request.aborted) throw error
+      if (lifetime.signal.aborted) return { text: '' }
+      return generationError(error instanceof Error ? error.message : String(error))
+    }
+  }
+  const typingSuggestion = async (
+    input: SuggestInput,
+    signal: AbortSignal,
+    refinement: boolean,
+  ): Promise<SuggestOutput> => {
+    const matches = await getExamples(input, signal, !refinement)
+    signal.throwIfAborted()
+    if (!matches) return { text: '' }
+    if (refinement && matches.length === 0) return { text: '', ...(notice ? { notice } : {}) }
+    const stream = input.streamID ? { input, clientStreamID: input.streamID } : undefined
+    const text = await generate(input, matches, signal, stream)
+    return {
+      ...normalizeSuggestions(text, input),
+      refined: true,
+      ...(notice ? { notice } : {}),
+    }
   }
   const suggest = async (input: SuggestInput, signal: AbortSignal): Promise<SuggestOutput> => {
     if (input.mode === 'next') {
@@ -823,15 +850,7 @@ export async function registerAutocomplete(
         .finally(() => nextPrompts.delete(pending))
       return { ...normalizeSuggestions(result.text, input), ...(notice ? { notice } : {}) }
     }
-    const matches = await getExamples(input, signal, true)
-    signal.throwIfAborted()
-    const stream = input.streamID ? { input, clientStreamID: input.streamID } : undefined
-    const text = await generate(input, matches, signal, stream)
-    return {
-      ...normalizeSuggestions(text, input),
-      refined: true,
-      ...(notice ? { notice } : {}),
-    }
+    return typingSuggestion(input, signal, false)
   }
   const refine = async (input: RefineInput, signal: AbortSignal): Promise<SuggestOutput> => {
     if (input.mode !== 'typing' || !promptPrefix(input.text)) return { text: '' }
@@ -840,16 +859,7 @@ export async function registerAutocomplete(
       examples.get(input.sessionID)?.prefix === promptPrefix(input.text)
     )
       return { text: '' }
-    const matches = await getExamples(input, signal)
-    signal.throwIfAborted()
-    if (matches.length === 0) return { text: '', ...(notice ? { notice } : {}) }
-    const stream = input.streamID ? { input, clientStreamID: input.streamID } : undefined
-    const text = await generate(input, matches, signal, stream)
-    return {
-      ...normalizeSuggestions(text, input),
-      refined: true,
-      ...(notice ? { notice } : {}),
-    }
+    return typingSuggestion(input, signal, true)
   }
   const presenceBySession = new Map<string, SetPresenceInput['presence']>()
   const registration = await context.rpc.register(Autocomplete, {
@@ -870,20 +880,21 @@ export async function registerAutocomplete(
     warmExamples: async (value, call) => {
       const args = value as WarmExamplesInput
       const matches = await getExamples(args, call.signal)
-      return { ready: matches.length > 0 }
+      call.signal.throwIfAborted()
+      return { ready: matches !== undefined && matches.length > 0 }
     },
-    suggest: (value, call) => {
-      const signal = AbortSignal.any([lifetime.signal, call.signal])
-      return suggest(value as SuggestInput, signal).catch((error: unknown) =>
-        call.error('generation', failure(error, signal), null),
-      )
-    },
-    refine: (value, call) => {
-      const signal = AbortSignal.any([lifetime.signal, call.signal])
-      return refine(value as RefineInput, signal).catch((error: unknown) =>
-        call.error('generation', failure(error, signal), null),
-      )
-    },
+    suggest: (value, call) =>
+      runSuggestion(
+        call.signal,
+        (signal) => suggest(value as SuggestInput, signal),
+        (message) => call.error('generation', message, null),
+      ),
+    refine: (value, call) =>
+      runSuggestion(
+        call.signal,
+        (signal) => refine(value as RefineInput, signal),
+        (message) => call.error('generation', message, null),
+      ),
   })
   emitDelta = (streamID, text, forks) => {
     void registration.events
