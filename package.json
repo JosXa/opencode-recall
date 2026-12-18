@@ -56,7 +56,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "vitest run && pnpm run test:render && pnpm run test:packed-worker",
-    "test:render": "bun test ./test/autocomplete-render.bun-test.ts",
+    "test:render": "bun test ./test/autocomplete-render.bun-test.ts ./test/autocomplete-mouse.bun-test.ts",
     "test:packed-worker": "pnpm run build && node --test test/packed-worker.node-test.mjs test/federated-worker.node-test.mjs test/autocomplete-tui.node-test.mjs",
     "eval:real-history": "tsx scripts/evaluate-real-history.ts",
     "eval:embeddings": "tsx scripts/evaluate-embedding-models.ts",

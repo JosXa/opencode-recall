@@ -143,10 +143,6 @@ export class AutocompleteGhost extends Renderable {
     if (this.#space?.editor !== editor) this.#restore()
     const start = origin(editor)
     const width = Math.max(1, editor.width)
-    // Keep the renderable's layout bounds over the input so the renderer visits
-    // it; painting still reads the final editor coordinates after layout.
-    this.left = editor.x - (this.parent?.x ?? 0)
-    this.width = width
     // Reserve a cell only for a visible dot on this row, never for an idle caret.
     const pad = caretVisible && !start.extra && !suffix.startsWith(' ') ? 1 : 0
     const content = pad ? ` ${suffix}` : suffix
@@ -158,7 +154,9 @@ export class AutocompleteGhost extends Renderable {
     }
     for (const view of this.#views) view.setWrapWidth(width)
     const lines = this.#reserveHeight(editor, start.extra, suffix.includes('\n'))
-    const row = origin(editor).row
+    const { row, column } = origin(editor)
+    this.left = editor.x + column - (this.parent?.x ?? 0)
+    this.width = Math.max(1, width - column)
     this.top = editor.y + row - (this.parent?.y ?? 0)
     this.visible = true
     this.height = Math.max(1, Math.min(lines, editor.height - row))
