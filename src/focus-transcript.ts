@@ -1,4 +1,4 @@
-import { decodeCursor, qualifyCursor } from './cursor.js'
+import { decodeCursor, encodeMessageCursor, qualifyCursor } from './cursor.js'
 import type { HistorySources } from './history-sources.js'
 import type { TranscriptMessage, TranscriptPart } from './transcript.js'
 
@@ -45,24 +45,21 @@ export function readFocusTranscripts(
         ...(anchored ? { anchorIndex: window.anchorIndex } : {}),
         messages: window.messages
           .filter((message) => message.role !== 'system')
-          .map((message) => ({
-            index: message.index,
-            cursor: qualifyCursor(message.id, message.sourceId),
-            text: renderFocusMessage(message, caps),
-          })),
+          .map((message) => renderFocusMessage(message, caps)),
       },
     ]
   })
 }
 
-function renderFocusMessage(message: TranscriptMessage, caps: FocusCaps): string {
+function renderFocusMessage(message: TranscriptMessage, caps: FocusCaps): FocusMessage {
   const textChars = caps.textChars
   const time = new Date(message.timeCreated).toISOString().slice(0, 16)
-  const cursor = qualifyCursor(message.id, message.sourceId)
-  return [
+  const cursor = encodeMessageCursor(message.id, message.sourceId)
+  const text = [
     `[#${message.index} ${message.role} ${cursor} ${time}]`,
     ...message.parts.map((part) => renderFocusPart(part, textChars, caps)),
   ].join('\n')
+  return { index: message.index, cursor, text }
 }
 
 function renderFocusPart(part: TranscriptPart, textChars: number, caps: FocusCaps): string {
