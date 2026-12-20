@@ -1,4 +1,4 @@
-import { qualifyCursor } from './cursor.js'
+import { encodeMessageCursor, qualifyCursor } from './cursor.js'
 import type {
   HistoryRenderer,
   TranscriptMessage,
@@ -82,7 +82,7 @@ function chatmlRole(role: string): string {
 
 function messageAttrs(message: TranscriptMessage, role: string): string[] {
   const attrs = [
-    attr('id', qualifyCursor(message.id, message.sourceId)),
+    attr('id', encodeMessageCursor(message.id, message.sourceId)),
     attr('index', String(message.index)),
     attr('time', new Date(message.timeCreated).toISOString()),
   ]

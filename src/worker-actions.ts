@@ -3,7 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve } from 'node:path'
 
 import { ChatmlRenderer } from './chatml-renderer.js'
-import { decodeCursor, qualifyCursor } from './cursor.js'
+import { decodeCursor, encodeMessageCursor, qualifyCursor } from './cursor.js'
 import type { SessionIndexRow, SessionScope } from './db.js'
 import { OllamaEmbeddingProvider } from './embedding.js'
 import { readFocusTranscripts } from './focus-transcript.js'
@@ -623,7 +623,7 @@ function renderMarkdownMessage(message: TranscriptMessage): string {
   const lines = [
     `## ${message.index}. ${message.role}`,
     '',
-    `id: \`${qualifyCursor(message.id, message.sourceId)}\`  `,
+    `id: \`${encodeMessageCursor(message.id, message.sourceId)}\`  `,
     `time: \`${new Date(message.timeCreated).toISOString()}\``,
   ]
 
