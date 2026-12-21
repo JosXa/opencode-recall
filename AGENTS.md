@@ -19,7 +19,7 @@ Use `node:*` imports for Node built-ins. Do not introduce `bun:*` imports or glo
 
 - Version bump should be determined from conventional commits.
 - No Changesets setup: bump `package.json`, then explicitly dispatch `.github/workflows/release.yml` for that version.
-- Keep the package name `@josxa/opencode-recall`. `main` is the OpenCode V2 line and publishes plain semver versions under the npm `latest` tag. The `v1` branch holds the OpenCode V1 line (1.x) and gets no new releases unless the user asks.
+- Publish `@josxa/opencode-recall` from `main` with a stable semver version and the npm `latest` tag.
 - Trusted publishing must stay tokenless: `.github/workflows/release.yml` uses `permissions.id-token: write` and `npm publish --provenance --access public`. Do not add an `NPM_TOKEN` secret for normal releases.
 - npm trusted publishing must point at owner `JosXa`, repository `opencode-recall`, workflow filename `release.yml` (file `.github/workflows/release.yml`), environment `npm`, and package `@josxa/opencode-recall`.
 

@@ -12,7 +12,11 @@ if (packageJson.name !== '@josxa/opencode-recall') {
   throw new Error(`Package name must remain @josxa/opencode-recall, received ${packageJson.name}`)
 }
 
-if (!/^\d+\.\d+\.\d+$/.test(packageJson.version)) {
+if (packageJson.publishConfig?.tag && packageJson.publishConfig.tag !== 'latest') {
+  throw new Error('Recall publishes only to latest')
+}
+
+if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(packageJson.version)) {
   throw new Error(`Version must be a plain semver release: ${packageJson.version}`)
 }
 

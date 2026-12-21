@@ -82,7 +82,7 @@ Add the package to your OpenCode V2 config:
 }
 ```
 
-Recall 2.0 and later runs on OpenCode V2 only. For OpenCode V1, pin `@josxa/opencode-recall@1` and see the [`v1` branch](https://github.com/JosXa/opencode-recall/tree/v1).
+Recall requires OpenCode 2. Install `@josxa/opencode-recall@latest` for the current release.
 
 To run from source, build a checkout with Node.js and pnpm and register its `dist` directory as `file:///path/to/opencode-recall/dist`:
 
