@@ -178,12 +178,16 @@ Suggestions wrap inside the prompt using the available rows. Recall
 temporarily reserves extra input height within OpenCode's limit and restores it
 when the suggestion hides. Longer suggestions are clipped at that limit.
 
-Recall searches for earlier prompts that resemble the first 256 normalized
-characters of the draft. It also looks for what you wrote after similar
-assistant replies. When both searches find enough matches, Recall sends two
-draft matches and one distinct follow-up. The model uses these examples to
-predict your next request and wording. An earlier approval gives no permission
-to act in the current conversation.
+Recall searches past conversations for up to five earlier `(assistant, user)`
+exchanges from other sessions. It embeds the draft and a topic-anchored draft
+alongside windows of the latest assistant reply, adds role-filtered lexical
+matches, and cross-scores each candidate against both the draft and reply so
+mid-turn assistant narration is skipped. Retrieval fans out across parallel
+worker shards and a dedicated lexical worker while reusing warmed reply
+embeddings and candidates for the active turn. Each exchange passes a compact
+snippet of the earlier assistant reply alongside your prompt. The model uses
+these examples to predict your next request and wording. An earlier approval
+gives no permission to act in the current conversation.
 
 Recall uses your wording before snippet expansion. It strips quoted lines,
 image markers and skill notices, then skips short acknowledgements, links,

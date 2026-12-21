@@ -7,7 +7,7 @@ import { decodeCursor, encodeMessageCursor, qualifyCursor } from './cursor.js'
 import type { SessionIndexRow, SessionScope } from './db.js'
 import { OllamaEmbeddingProvider } from './embedding.js'
 import { readFocusTranscripts } from './focus-transcript.js'
-import { HistorySources } from './history-sources.js'
+import { HistorySources, type PromptQueryEmbeddings } from './history-sources.js'
 import { parseReadMode } from './read-mode.js'
 import { formatSearchResult, formatSearchResults } from './search.js'
 import { currentSessionCursor, type SourceOptions } from './sources.js'
@@ -133,6 +133,20 @@ function withHistory<T>(
   }
 }
 
+function deserializePromptEmbeddings(
+  raw: NonNullable<
+    Extract<HistoryWorkerRequest, { readonly kind: 'prompt-examples' }>['args']['embeddings']
+  >,
+): PromptQueryEmbeddings {
+  return {
+    model: raw.model,
+    userQueries: raw.userQueries,
+    userVectors: raw.userVectors.map((values) => Float32Array.from(values)),
+    situationQueries: raw.situationQueries,
+    situationVectors: raw.situationVectors.map((values) => Float32Array.from(values)),
+  }
+}
+
 async function executePromptExamples(
   request: Extract<HistoryWorkerRequest, { readonly kind: 'prompt-examples' }>,
   cache?: PersistentWorkerCache,
@@ -141,13 +155,45 @@ async function executePromptExamples(
   const { provider, release: releaseProvider } = acquireProvider(cache)
   try {
     if (request.args.sync) await history.sync(provider)
-    return JSON.stringify(
-      await history.promptExamples(
+    if (request.args.phase === 'embed') {
+      const embedded = await history.embedPromptQueries(
         request.args.prefix,
-        currentSessionCursor(request.context.sessionID, request.args),
+        request.args.situation,
         provider,
-        { directory: request.args.directory, situation: request.args.situation },
-      ),
+        request.args.reuseSituation === undefined
+          ? undefined
+          : {
+              queries: request.args.reuseSituation.queries,
+              vectors: request.args.reuseSituation.vectors.map((values) =>
+                Float32Array.from(values),
+              ),
+            },
+      )
+      return JSON.stringify({
+        model: embedded.model,
+        userQueries: embedded.userQueries,
+        userVectors: embedded.userVectors.map((vector) => Array.from(vector)),
+        situationQueries: embedded.situationQueries,
+        situationVectors: embedded.situationVectors.map((vector) => Array.from(vector)),
+      })
+    }
+    const session = currentSessionCursor(request.context.sessionID, request.args)
+    const context = {
+      directory: request.args.directory,
+      situation: request.args.situation,
+      ...(request.args.shard === undefined ? {} : { shard: request.args.shard }),
+      ...(request.args.lanes === undefined ? {} : { lanes: request.args.lanes }),
+      ...(request.args.embeddings === undefined
+        ? {}
+        : { embeddings: deserializePromptEmbeddings(request.args.embeddings) }),
+    }
+    if (request.args.phase === 'candidates') {
+      return JSON.stringify(
+        await history.promptExampleCandidates(request.args.prefix, session, provider, context),
+      )
+    }
+    return JSON.stringify(
+      await history.promptExamples(request.args.prefix, session, provider, context),
     )
   } finally {
     releaseHistory()

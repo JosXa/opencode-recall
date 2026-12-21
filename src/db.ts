@@ -3,6 +3,27 @@ import { installHistorySchema } from './history-schema.js'
 import { isHumanPrompt, submittedPrompt } from './prompt-example.js'
 import { Database } from './sqlite.js'
 
+function buildTurnPair(
+  userId: string,
+  prompt: string,
+  assistantMessageId: string,
+  selfText: string,
+  later: readonly { readonly id: string; readonly text: string }[],
+  allowMidTurn: boolean,
+): TurnPair | undefined {
+  const nonEmptyLater = later.filter((item) => item.text.length > 0)
+  if (!allowMidTurn && nonEmptyLater.length > 1) return undefined
+  const chosen =
+    nonEmptyLater[0] ?? (selfText ? { id: assistantMessageId, text: selfText } : undefined)
+  return {
+    userId,
+    prompt,
+    ...(chosen ? { assistantId: chosen.id } : {}),
+    assistantText: chosen?.text ?? '',
+    isFinal: nonEmptyLater.length === 0,
+  }
+}
+
 const WHITESPACE_REGEX = /\s+/u
 
 export interface SearchOptions {
@@ -18,8 +39,17 @@ export interface SearchOptions {
   /** Semantic only: filter roles before the candidate limit. */
   readonly role?: 'user' | 'assistant'
   readonly keywordBoost?: boolean
+  readonly shard?: { readonly index: number; readonly count: number }
   /** Lexical only: every term must occur in the session, as a word prefix. */
   readonly matchAll?: boolean
+}
+
+export interface TurnPair {
+  readonly userId: string
+  readonly prompt: string
+  readonly assistantId?: string
+  readonly assistantText: string
+  readonly isFinal: boolean
 }
 
 export interface SessionIndexOptions {
@@ -677,12 +707,8 @@ export class HistoryDatabase {
     return this.readWindowForSession(sessionId, { mode: 'head', limit: totalMessages })
   }
 
-  /** Recover original human wording rather than expanded snippets or synthetic turns. */
   public humanPrompt(messageId: string): string | undefined {
-    const hasNative =
-      this.#db.query("select 1 from main.sqlite_master where name = 'session_message'").get() !==
-      null
-    if (hasNative) {
+    if (this.#hasNativeMessages()) {
       const row = this.#db
         .query<{ data: string }, [string]>(`
           select json_object('agents', json_extract(data, '$.agents'),
@@ -723,36 +749,235 @@ export class HistoryDatabase {
   }
 
   public followingHumanPrompt(sessionId: string, assistantMessageId: string): string | undefined {
-    const hasNative =
-      this.#db.query("select 1 from main.sqlite_master where name = 'session_message'").get() !==
-      null
-    if (hasNative) {
-      const seqRow = this.#db
-        .query<{ seq: number }, [string]>('select seq from main.session_message where id = ?')
-        .get(assistantMessageId)
-      if (seqRow) {
-        const next = this.#db
-          .query<{ id: string }, [string, number]>(`
-            select id from main.session_message
-            where session_id = ? and type = 'user' and seq > ?
-            order by seq asc limit 1
+    const pair = this.followingTurnPair(sessionId, assistantMessageId, true)
+    return pair?.prompt
+  }
+
+  public precedingAssistant(
+    sessionId: string,
+    userMessageId: string,
+  ): { readonly id: string; readonly text: string } | undefined {
+    if (this.#hasNativeMessages()) {
+      const user = this.#db
+        .query<{ seq: number }, [string, string]>(
+          'select seq from main.session_message where id = ? and session_id = ?',
+        )
+        .get(userMessageId, sessionId)
+      if (user) {
+        const rows = this.#db
+          .query<{ id: string; data: string }, [string, number, string, number]>(`
+            select id, data from main.session_message
+            where session_id = ? and type = 'assistant' and seq < ?
+              and seq > coalesce(
+                (select max(seq) from main.session_message where session_id = ? and type = 'user' and seq < ?),
+                -1
+              )
+            order by seq desc
+            limit 4
           `)
-          .get(sessionId, seqRow.seq)
-        return next ? this.humanPrompt(next.id) : undefined
+          .all(sessionId, user.seq, sessionId, user.seq)
+        for (const row of rows) {
+          const text = this.#nativeAssistantText(row.id, row.data)
+          if (text) return { id: row.id, text }
+        }
+        return undefined
       }
     }
-    const timeRow = this.#db
-      .query<{ time: number }, [string]>('select time_created as time from message where id = ?')
-      .get(assistantMessageId)
-    if (!timeRow) return undefined
-    const next = this.#db
-      .query<{ id: string }, [string, number]>(`
+    if (!this.#hasLegacyMessages()) return undefined
+    const user = this.#db
+      .query<{ time: number }, [string, string]>(
+        'select time_created as time from message where id = ? and session_id = ?',
+      )
+      .get(userMessageId, sessionId)
+    if (!user) return undefined
+    const rows = this.#db
+      .query<{ id: string }, [string, number, string, number]>(`
         select id from message
-        where session_id = ? and json_extract(data, '$.role') = 'user' and time_created > ?
-        order by time_created asc, id asc limit 1
+        where session_id = ? and json_extract(data, '$.role') = 'assistant' and time_created < ?
+          and time_created > coalesce(
+            (select max(time_created) from message where session_id = ? and json_extract(data, '$.role') = 'user' and time_created < ?),
+            -1
+          )
+        order by time_created desc, id desc
+        limit 4
       `)
-      .get(sessionId, timeRow.time)
-    return next ? this.humanPrompt(next.id) : undefined
+      .all(sessionId, user.time, sessionId, user.time)
+    for (const row of rows) {
+      const text = this.#legacyAssistantText(row.id)
+      if (text) return { id: row.id, text }
+    }
+    return undefined
+  }
+
+  public followingTurnPair(
+    sessionId: string,
+    assistantMessageId: string,
+    allowMidTurn = false,
+  ): TurnPair | undefined {
+    const native = this.#hasNativeMessages()
+      ? this.#followingNativeTurnPair(sessionId, assistantMessageId, allowMidTurn)
+      : undefined
+    if (native !== undefined) return native
+    return this.#hasLegacyMessages()
+      ? this.#followingLegacyTurnPair(sessionId, assistantMessageId, allowMidTurn)
+      : undefined
+  }
+
+  #followingNativeTurnPair(
+    sessionId: string,
+    assistantMessageId: string,
+    allowMidTurn: boolean,
+  ): TurnPair | undefined {
+    const current = this.#db
+      .query<{ seq: number; data: string }, [string, string]>(
+        'select seq, data from main.session_message where id = ? and session_id = ?',
+      )
+      .get(assistantMessageId, sessionId)
+    if (!current) return undefined
+    const next = this.#db
+      .query<{ id: string; seq: number }, [string, number]>(`
+        select id, seq from main.session_message
+        where session_id = ? and type = 'user' and seq > ?
+        order by seq asc
+        limit 1
+      `)
+      .get(sessionId, current.seq)
+    if (!next) return undefined
+    const prompt = this.humanPrompt(next.id)
+    if (!prompt) return undefined
+    const laterRows = this.#db
+      .query<{ id: string; data: string }, [string, number, number]>(`
+        select id, data from main.session_message
+        where session_id = ? and type = 'assistant' and seq > ? and seq < ?
+        order by seq desc
+        limit 4
+      `)
+      .all(sessionId, current.seq, next.seq)
+    const later = laterRows.map((row) => ({
+      id: row.id,
+      text: this.#nativeAssistantText(row.id, row.data),
+    }))
+    return buildTurnPair(
+      next.id,
+      prompt,
+      assistantMessageId,
+      this.#nativeAssistantText(assistantMessageId, current.data),
+      later,
+      allowMidTurn,
+    )
+  }
+
+  #followingLegacyTurnPair(
+    sessionId: string,
+    assistantMessageId: string,
+    allowMidTurn: boolean,
+  ): TurnPair | undefined {
+    const current = this.#db
+      .query<{ time: number }, [string, string]>(
+        'select time_created as time from message where id = ? and session_id = ?',
+      )
+      .get(assistantMessageId, sessionId)
+    if (!current) return undefined
+    const next = this.#db
+      .query<{ id: string; time: number }, [string, number]>(`
+        select id, time_created as time from message
+        where session_id = ? and json_extract(data, '$.role') = 'user' and time_created > ?
+        order by time_created asc, id asc
+        limit 1
+      `)
+      .get(sessionId, current.time)
+    if (!next) return undefined
+    const prompt = this.humanPrompt(next.id)
+    if (!prompt) return undefined
+    const laterRows = this.#db
+      .query<{ id: string }, [string, number, number]>(`
+        select id from message
+        where session_id = ? and json_extract(data, '$.role') = 'assistant'
+          and time_created > ? and time_created < ?
+        order by time_created desc, id desc
+        limit 4
+      `)
+      .all(sessionId, current.time, next.time)
+    const later = laterRows.map((row) => ({ id: row.id, text: this.#legacyAssistantText(row.id) }))
+    return buildTurnPair(
+      next.id,
+      prompt,
+      assistantMessageId,
+      this.#legacyAssistantText(assistantMessageId),
+      later,
+      allowMidTurn,
+    )
+  }
+
+  #nativeMessagesFlag?: boolean
+  #nativePartsFlag?: boolean
+  #legacyMessagesFlag?: boolean
+
+  #hasNativeMessages(): boolean {
+    if (this.#nativeMessagesFlag === undefined) {
+      this.#nativeMessagesFlag =
+        this.#db.query("select 1 from main.sqlite_master where name = 'session_message'").get() !==
+        null
+    }
+    return this.#nativeMessagesFlag
+  }
+
+  #hasNativeParts(): boolean {
+    if (this.#nativePartsFlag === undefined) {
+      this.#nativePartsFlag =
+        this.#db.query("select 1 from main.sqlite_master where name = 'session_part'").get() !==
+        null
+    }
+    return this.#nativePartsFlag
+  }
+
+  #hasLegacyMessages(): boolean {
+    if (this.#legacyMessagesFlag === undefined) {
+      this.#legacyMessagesFlag =
+        this.#db.query("select 1 from main.sqlite_master where name = 'message'").get() !== null
+    }
+    return this.#legacyMessagesFlag
+  }
+
+  #nativeAssistantText(messageId: string, data: string): string {
+    const parsed = JSON.parse(data) as {
+      content?: ReadonlyArray<{ readonly type?: string; readonly text?: string }>
+    }
+    const inline = Array.isArray(parsed.content)
+      ? parsed.content
+          .filter((part) => part?.type === 'text' && typeof part.text === 'string')
+          .map((part) => part.text ?? '')
+          .join('\n')
+          .trim()
+      : ''
+    if (inline || !this.#hasNativeParts()) return inline
+    return this.#db
+      .query<{ text: string | null }, [string]>(`
+        select json_extract(data, '$.text') as text
+        from main.session_part
+        where message_id = ? and type = 'text'
+        order by ordinal asc
+      `)
+      .all(messageId)
+      .map((part) => part.text ?? '')
+      .filter(Boolean)
+      .join('\n')
+      .trim()
+  }
+
+  #legacyAssistantText(messageId: string): string {
+    return readParts(this.#db, [messageId])
+      .flatMap((part) => {
+        const data = JSON.parse(part.data) as {
+          type?: string
+          text?: string
+          synthetic?: boolean
+          ignored?: boolean
+        }
+        return data.type === 'text' && !data.synthetic && !data.ignored ? [data.text ?? ''] : []
+      })
+      .join('\n')
+      .trim()
   }
 
   public readWindow(anchorMessageId: string, options: ReadOptions): WindowRows {
