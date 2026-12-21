@@ -59,6 +59,7 @@ export class AutocompleteGhost extends Renderable {
   #splitAt = -1
   #firstLineOffset = 0
   #scrolled = false
+  #insertion: { editor: TextareaRenderable; inline: boolean } | undefined
   #space: { editor: TextareaRenderable; minimum: HeightConstraint; reserved: number } | undefined
 
   constructor(ctx: RenderContext, { fg, primaryFg, ...options }: AutocompleteGhostOptions) {
@@ -81,6 +82,12 @@ export class AutocompleteGhost extends Renderable {
   }
 
   get hasRoom() {
+    if (this.#insertion) {
+      const { editor, inline } = this.#insertion
+      if (!this.visible || editor.isDestroyed) return false
+      const row = inline ? editor.visualCursor.visualRow : editor.height
+      return row >= 0 && editor.screenY + row < editor.ctx.height
+    }
     const editor = this.#space?.editor
     return (
       !!editor &&
@@ -92,6 +99,7 @@ export class AutocompleteGhost extends Renderable {
   }
 
   hide() {
+    this.#insertion = undefined
     this.visible = false
     this.#restore()
   }
@@ -139,7 +147,31 @@ export class AutocompleteGhost extends Renderable {
     this.#text.setStyledText(new StyledText(chunks))
   }
 
-  update(editor: TextareaRenderable, suffix: string, caretVisible = false, primaryLength = 0) {
+  #showInsertion(editor: TextareaRenderable, fragment: string, after: string) {
+    this.#restore()
+    const cursor = editor.visualCursor
+    const width = editor.editBuffer.measureText(fragment)
+    const inline = !after.split('\n', 1)[0]?.trim() && cursor.visualCol + width <= editor.width
+    if (!fragment.trim() || (!inline && width + 2 > editor.width)) return this.hide()
+    this.#insertion = { editor, inline }
+    this.#setContent(fragment, fragment.length)
+    this.left = editor.x - (this.parent?.x ?? 0)
+    this.top = editor.y + (inline ? cursor.visualRow : editor.height) - (this.parent?.y ?? 0)
+    this.width = editor.width
+    this.height = 1
+    this.visible = true
+    this.requestRender()
+  }
+
+  update(
+    editor: TextareaRenderable,
+    suffix: string,
+    caretVisible = false,
+    primaryLength = 0,
+    after = '',
+  ) {
+    if (after.trim()) return this.#showInsertion(editor, suffix.slice(0, primaryLength), after)
+    this.#insertion = undefined
     if (this.#space?.editor !== editor) this.#restore()
     const start = origin(editor)
     const width = Math.max(1, editor.width)
@@ -153,7 +185,8 @@ export class AutocompleteGhost extends Renderable {
       for (const view of this.#views) view.setFirstLineOffset(start.column)
     }
     for (const view of this.#views) view.setWrapWidth(width)
-    const lines = this.#reserveHeight(editor, start.extra, suffix.includes('\n'))
+    const trailingRows = after.split('\n').length - 1
+    const lines = this.#reserveHeight(editor, start.extra, suffix.includes('\n'), trailingRows)
     const { row, column } = origin(editor)
     this.left = editor.x + column - (this.parent?.x ?? 0)
     this.width = Math.max(1, width - column)
@@ -163,11 +196,16 @@ export class AutocompleteGhost extends Renderable {
     this.requestRender()
   }
 
-  #reserveHeight(editor: TextareaRenderable, extra: number, multiline: boolean) {
+  #reserveHeight(
+    editor: TextareaRenderable,
+    extra: number,
+    multiline: boolean,
+    trailingRows: number,
+  ) {
     const minimum = this.#space?.minimum ?? editor.getMinHeight()
     const maximum = editor.getMaxHeight()
     const maximumHeight = maximum.unit === Yoga.Unit.Point ? maximum.value : editor.ctx.height
-    const draftRows = editor.editorView.getTotalVirtualLineCount()
+    const draftRows = editor.editorView.getTotalVirtualLineCount() - trailingRows
     const available = Math.max(1, maximumHeight - (multiline ? 1 : draftRows) + 1 - extra)
     const lines = Math.min(
       available,
@@ -182,7 +220,12 @@ export class AutocompleteGhost extends Renderable {
       this.#space = { editor, minimum, reserved }
       editor.minHeight = reserved
     }
-    this.#scroll(editor, multiline && editor.height >= maximumHeight ? lines - 1 + extra : 0)
+    this.#scroll(
+      editor,
+      multiline && editor.height >= maximumHeight
+        ? Math.max(0, lines - 1 + extra - trailingRows)
+        : 0,
+    )
     return lines
   }
 
@@ -198,6 +241,17 @@ export class AutocompleteGhost extends Renderable {
   }
 
   override renderSelf(buffer: OptimizedBuffer) {
+    if (this.#insertion && this.hasRoom) {
+      const { editor, inline } = this.#insertion
+      const cursor = editor.visualCursor
+      buffer.drawText(
+        inline ? this.#content : `↳ ${this.#content}`,
+        editor.screenX + (inline ? cursor.visualCol : 0),
+        editor.screenY + (inline ? cursor.visualRow : editor.height),
+        this.#primaryFg,
+      )
+      return
+    }
     const editor = this.#space?.editor
     if (!(editor && this.hasRoom)) return
     const start = origin(editor)

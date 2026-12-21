@@ -84,6 +84,61 @@ test('a complete generated continuation becomes cached sentences without rewriti
     expect(normalizeSuggestions(raw, snapshot())).toEqual({ text: '' })
 })
 
+test('inserting a phrase leaves existing text and whitespace on both sides intact', () => {
+  for (const [afterCursor, continuation, expected] of [
+    [' before lunch', ' the tests before lunch', 'run the tests before lunch'],
+    ['before lunch', 'the tests ', 'run the tests before lunch'],
+    ['before lunch', 'the tests', 'run the tests before lunch'],
+    ['\n\nAlso lint.', 'the tests', 'run the tests\n\nAlso lint.'],
+    ['\n \t\n', 'the tests', 'run the tests\n \t\n'],
+  ] as const) {
+    const result = normalizeSuggestions(JSON.stringify({ continuation }), snapshot('run ', { afterCursor }))
+    expect(result.text + afterCursor).toBe(expected)
+  }
+  const state = snapshot('run ', { afterCursor: 'the tests.' })
+  expect(normalizeSuggestions('{"continuation":"the tests."}', state)).toEqual({ text: '' })
+  expect(normalizeSuggestions('{"continuation":"first\\nsecond"}', state)).toEqual({ text: '' })
+})
+
+test('navigating inside text leaves Right free until typing resumes', async () => {
+  vi.useFakeTimers()
+  const request = vi.fn(async () => ({ text: 'run the tests' }))
+  const controller = new AutocompleteController(request, () => {})
+  controller.update(snapshot('run before lunch'))
+  const moved = snapshot('run ', { afterCursor: 'before lunch' })
+  controller.update(moved)
+  controller.update(moved)
+  await vi.advanceTimersByTimeAsync(300)
+  expect(request).not.toHaveBeenCalled()
+  controller.update({ ...moved, text: 'run the ' })
+  await vi.advanceTimersByTimeAsync(150)
+  expect(controller.fragment).toBe('tests')
+  controller.dispose()
+})
+
+test('changing only the right side cancels stale suggestions and isolates cached insertions', async () => {
+  vi.useFakeTimers()
+  const first = snapshot('run ', { afterCursor: ' before merging' })
+  const second = snapshot('run ', { afterCursor: ' before publishing' })
+  const request = vi.fn(async (input: SuggestInput) => ({
+    text: input.text + (input.afterCursor === first.afterCursor ? 'the tests' : 'the build'),
+  }))
+  const controller = new AutocompleteController(request, () => {}, 150, undefined, { stream: true })
+  controller.update(first)
+  await vi.advanceTimersByTimeAsync(150)
+  expect(controller.preview).toBe('the tests')
+  controller.update(second)
+  expect(controller.preview).toBe('')
+  await vi.advanceTimersByTimeAsync(150)
+  expect(controller.preview).toBe('the build')
+  controller.update(first)
+  expect(controller.preview).toBe('the tests')
+  controller.accepted('run the')
+  expect(controller.preview).toBe(' tests')
+  expect(request).toHaveBeenCalledTimes(2)
+  controller.dispose()
+})
+
 test('malformed model output is reported instead of being cached as an empty continuation', async () => {
   vi.useFakeTimers()
   const raw = ' caused autocomplete to stop—the model returning an empty response, or the response being rejected during validation?'
@@ -214,7 +269,7 @@ test('acceptance reveals cached chunks immediately while one bounded refill runs
   controller.dispose()
 })
 
-test('a short next action prepares follow-up text before acceptance and keeps the first action visible', async () => {
+test('an idle suggestion stays a single action until the user accepts it', async () => {
   vi.useFakeTimers()
   const refill = Promise.withResolvers<{ text: string; continuations: string[] }>()
   const request = vi.fn(async (input: SuggestInput) => {
@@ -225,12 +280,13 @@ test('a short next action prepares follow-up text before acceptance and keeps th
   const controller = new AutocompleteController(request, () => {})
   controller.update(snapshot('', { mode: 'next' }))
   await vi.advanceTimersByTimeAsync(0)
+  expect(controller.preview).toBe('Review the changes.')
+  expect(request).toHaveBeenCalledTimes(1)
+  controller.accepted('Review the changes.')
   expect(request).toHaveBeenCalledTimes(2)
   expect(request.mock.calls[1]?.[0]).toEqual(expect.objectContaining({ mode: 'typing', text: 'Review the changes.' }))
   refill.resolve({ text: 'Review the changes. Check cancellation.', continuations: [' Explain any issues.'] })
   await vi.advanceTimersByTimeAsync(0)
-  expect(controller.suffix).toBe('Review the changes.')
-  controller.accepted('Review the changes.')
   expect(controller.suffix).toBe(' Check cancellation.')
   controller.accepted('Review the changes. Check cancellation.')
   expect(controller.suffix).toBe(' Explain any issues.')
@@ -766,7 +822,7 @@ test('turn-end suggestions cancel as soon as typing starts and no-suggestion is 
   controller.update(snapshot('r', { eligible: false }))
   controller.update(snapshot('r'))
   await vi.advanceTimersByTimeAsync(150)
-  expect(request).toHaveBeenCalledTimes(3)
+  expect(request.mock.calls.map(([input]) => input.text)).toEqual(['', 'r'])
   controller.dispose()
 })
 

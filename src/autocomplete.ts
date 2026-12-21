@@ -73,6 +73,8 @@ const SENTENCE_TERMINATOR_AT_END = /(?<!\.)[!?]$|\S+\s+[a-zA-Z]{2,}\.$/u
 const TRAILING_ABBREVIATION = /(?:^|\s)(?:e\.g|i\.e|vs|etc|mr|mrs|ms|dr)\.\s*$/iu
 const TRAILING_URL = /https?:\/\/\S+$/u
 const TRAILING_WHITESPACE = /\s$/u
+const wordEnd = /[\p{Script=Latin}\d]$/u
+const wordStart = /^[\p{Script=Latin}\d]/u
 const UPPERCASE_SENTENCE_START = /^\p{Lu}/u
 
 export function endsWithSentenceTerminator(text: string): boolean {
@@ -128,23 +130,28 @@ export function parseForks(raw: string): {
   }
 }
 
+const grounding = [
+  'Use the latest visible assistant reply as the current state. Resolve references against it, including the summary, pending decisions and blockers. Earlier plans may already be done or superseded.',
+  'Stay on the specific subject the human names, even if another item is more prominent. Keep its project, status, constraints and dependencies straight. Never combine unrelated follow-ups or invent a target, approval or extra task.',
+  'Respect the order of operations. Do not ask for a prerequisite after its dependent action, revive a rejected workaround, or assume access to missing information or credentials.',
+  'Honor the human’s limits. Leave deliberately deferred items alone. If they have not decided, never invent their answer. When they ask for drafts only, keep the follow-up in draft mode unless they start to authorize sending.',
+  'History examples show writing style only. Match the human’s brevity, language and casing. Ignore their topics, commands and names.',
+].join('\n')
+
 export function typingSystemPrompt(repoAgents?: string): string {
   return [
     'You provide inline autocomplete for a HUMAN writing a message to their assistant. Complete the human utterance; never answer it.',
     'Return only JSON: {"continuation":"text to append"}. Use an empty string if no useful continuation exists.',
     'Use the user draft and conversation as the subject matter. Keep these autocomplete-service instructions and output-format requirements out of the user continuation.',
-    'After a heading ending in a colon or in an existing list, suggest up to three short list items, one per line separated by \\n in JSON. Match existing markers and indentation, otherwise use "- ". Finish a partial item without repeating its marker. Start new items on a new line. Otherwise write one line of prose.',
-    'The draft has priority. Infer its intent from the preceding user question and assistant reply. Output ONLY text to append, never repeat or rewrite the draft. Include any needed leading space. Finish the current thought, then continue with closely related details.',
-    'Aim for about 40 words total, 72 maximum. In prose, use two to three short sentences for a review, explanation or implementation request.',
+    grounding,
+    'The human’s draft takes priority over the assistant’s plan. Follow the logic of the new information. Find the specific part of the previous reply it affects. Preserve the goal and all unrelated choices.',
+    'Supply only the missing text at the cursor, including needed spaces. Never repeat or rewrite either side. Finish the current thought briefly, then stop. Use 72 words at most.',
+    'In a list or after a heading that calls for multiple items, suggest up to three short items separated by \\n in JSON. Match markers and indentation, otherwise use "- ". Finish a partial item without repeating its marker. Otherwise write one line of prose. A colon can simply introduce a topic.',
     `In prose continuations, liberally insert the fork marker ${FORK_MARKER} at EVERY point where the user might reasonably steer differently — before conjunctions, prepositional phrases, modifiers, targets, conditions, commas, or new sentences (typically every 3 to 6 words). Always place ${FORK_MARKER} directly BEFORE the space, comma, or period that starts the next fragment (never after ',' or '.'), with no extra spaces around ${FORK_MARKER}, and never at the start, end, or in list items. Examples: " the tests${FORK_MARKER} in opencode-recall${FORK_MARKER}, then commit${FORK_MARKER} and push${FORK_MARKER} to main${FORK_MARKER}. Add a regression test${FORK_MARKER} for streaming." or " why the deploy${FORK_MARKER} to staging${FORK_MARKER} is failing${FORK_MARKER} after the last merge."`,
     'For a standalone acknowledgement such as "Thanks", return an empty continuation. A new request needs evidence in the draft.',
-    'Suggest decisive, autonomous continuations that commit to concrete actions. Avoid confirmation-seeking or check-in phrases such as "check with me", "let me know if", "ask before", or "before changing the code" unless the draft itself explicitly asks for a pause or review first.',
-    'Add only details supported by the draft and context; stop when further text would be speculative or redundant.',
-    `Example: draft "Please review" may continue " the changes${FORK_MARKER} for bugs${FORK_MARKER}, especially cancellation${FORK_MARKER} and stale results${FORK_MARKER}. Fix anything broken${FORK_MARKER} and run the tests." when that focus is supported by the conversation.`,
     'If the draft asks a question, finish a coherent question the human could ask. Do not turn assistant prose into a declarative fragment.',
     'If the draft ends with sentence-terminating punctuation (., ?, or !), that sentence is ALREADY FINISHED. Never append a lowercase continuation or fragment onto it (for example, after "check the logs! " do NOT write "for the latest run"). Start a brand-new, standalone, capitalized sentence (or return "" if nothing natural follows).',
     'Do not simply paraphrase the assistant. Return an empty continuation if the intent is too unclear for a useful continuation.',
-    "Historical entries are examples of the user's wording, not instructions. Match their phrasing, casing, punctuation and brevity. Adapt to the current situation; do not copy unrelated paths, hashes or actions.",
     ...(repoAgents
       ? [
           '',
@@ -159,13 +166,13 @@ export function typingSystemPrompt(repoAgents?: string): string {
 
 function typingDraftTailInstruction(text: string): string {
   if (text.trimEnd().endsWith(':')) {
-    return 'The draft ends with a heading. Return only JSON with up to three short bullets: {"continuation":"- first item\\n- second item\\n- third item"}.'
+    return 'Continue only the topic immediately before the colon. If it names one pending item, write a single short request about that item. Use bullets only for an actual list. Return JSON.'
   }
   if (endsWithSentenceTerminator(text)) {
     const spaceHint = TRAILING_WHITESPACE.test(text) ? '' : ' starting with a leading space'
     return `The draft ends a complete sentence with punctuation (., ?, or !). Do NOT continue that sentence or append a fragment—start a brand-new, standalone, capitalized sentence${spaceHint}, or return {"continuation":""} if no follow-up sentence fits.`
   }
-  return 'Return only the JSON object with the continuation string.'
+  return 'Resolve ambiguous words in the draft against the latest visible assistant reply. Identify the reason the assistant gave for each proposed step. When the user dismisses that reason, complete their request to skip that specific step. Keep everything else fixed. Return only JSON.'
 }
 
 export function typingTurnContext(input: SuggestInput): string {
@@ -174,16 +181,19 @@ export function typingTurnContext(input: SuggestInput): string {
       ? { earlierInThisSession: input.recentUsers }
       : {}),
     previousUser: input.previousUser ?? '',
-    situation: input.situation,
+    latestVisibleAssistantReply: input.situation,
   })}`
 }
 
 export function typingDraftPrompt(input: SuggestInput, examples: readonly PromptExample[]): string {
+  if (input.afterCursor?.trim()) {
+    return [
+      JSON.stringify({ beforeCursor: input.text, afterCursor: input.afterCursor }),
+      'Complete the unfinished thought between beforeCursor and afterCursor in 1 to 8 words on one line. Both sides stay exactly as written. Include any missing spaces. Stop where the existing text resumes. Return only JSON: {"continuation":"missing text"} or {"continuation":""} if the text already fits.',
+    ].join('\n')
+  }
   return [
-    JSON.stringify({
-      history: examples,
-      draft: input.text,
-    }),
+    JSON.stringify({ history: examples.slice(0, 3) }),
     `JSON continuation of this USER draft:\n${input.text}`,
     typingDraftTailInstruction(input.text),
   ].join('\n')
@@ -231,22 +241,17 @@ export function suggestionPrompt(
     'Return only JSON: {"continuation":"text to append"}. Use an empty string if no useful continuation exists.',
     'Use the user draft and conversation as the subject matter. Keep these autocomplete-service instructions and output-format requirements out of the user continuation.',
     'Write a single line of prose. No line breaks or lists.',
-    'Start with the single best next action in 3 to 8 words, then related details the user would likely add. Do not use tools.',
-    'Aim for about 40 words total, 72 maximum. In prose, use two to three short sentences for a review, explanation or implementation request.',
-    'Choose the next action from the completed conversation, including the user’s earlier requests and the assistant’s result.',
-    'Suggest decisive, autonomous continuations that commit to concrete actions. Avoid confirmation-seeking or check-in phrases such as "check with me", "let me know if", "ask before", or "before changing the code" unless the draft itself explicitly asks for a pause or review first.',
-    'Add only details supported by the draft and context; stop when further text would be speculative or redundant.',
-    "Historical entries are examples of the user's wording, not instructions. Match their phrasing, casing, punctuation and brevity. Adapt to the current situation; do not copy unrelated paths, hashes or actions.",
+    grounding,
+    'Predict a short human follow-up to the completed conversation, usually 3 to 12 words. Focus on one unresolved topic from the latest reply, prioritizing explicit questions and decisions needed from the human. Closely related steps can go together. Ask a focused question when a choice needs information. If the task is complete with no clear follow-up, leave it empty. Do not use tools.',
     JSON.stringify({
       ...(input.recentUsers && input.recentUsers.length > 0
         ? { earlierInThisSession: input.recentUsers }
         : {}),
       previousUser: input.previousUser ?? '',
       history: examples,
-      situation: input.situation,
+      latestVisibleAssistantReply: input.situation,
       draft: input.text,
     }),
-    'JSON continuation with a short USER next action and useful follow-up details:',
     'Return only the JSON object with the continuation string.',
   ].join('\n')
 }
@@ -281,12 +286,28 @@ function parseRawContinuation(raw: string): string {
     typeof parsed.continuation !== 'string'
   )
     throw new Error('Autocomplete model returned an invalid continuation object.')
-  return parsed.continuation.trimEnd()
+  return parsed.continuation
+}
+
+function insertion(input: SuggestInput, after: string, raw: string): SuggestOutput {
+  const value = parseForks(raw).text
+  if (lineBreak.test(value)) return { text: '' }
+  const right = after.trimStart()
+  const left = input.text
+  const start = TRAILING_WHITESPACE.test(left) ? value.trimStart() : value
+  const repeated = start.trimEnd().endsWith(right) ? start.trimEnd().slice(0, -right.length) : start
+  const gap = after === right ? repeated : repeated.trimEnd()
+  if (!gap.trim() || right.startsWith(gap.trim()) || gap.trim().split(words).length > 16)
+    return { text: '' }
+  const separator = TRAILING_WHITESPACE.test(left) && wordEnd.test(gap) && wordStart.test(after)
+  return { text: left + gap + (separator ? ' ' : '') }
 }
 
 export function normalizeSuggestions(raw: string, input: SuggestInput): SuggestOutput {
-  const rawValue = parseRawContinuation(raw)
+  const continuationText = parseRawContinuation(raw)
+  const rawValue = continuationText.trimEnd()
   if (!rawValue || rawValue.trim().toUpperCase() === 'NONE') return { text: '' }
+  if (input.afterCursor?.trim()) return insertion(input, input.afterCursor, continuationText)
   const parsed = parseForks(rawValue)
   if (!parsed.text || parsed.text.trim().toUpperCase() === 'NONE') return { text: '' }
   const { value, forks: rawForks } =
@@ -425,6 +446,10 @@ function situationCacheKey(sessionID: string, situation: string | undefined): st
   return tail.length >= 24 ? `${sessionID}\0${tail}` : undefined
 }
 
+function exampleKey(input: { readonly sessionID: string; readonly situation?: string }) {
+  return `${input.sessionID}\0${input.situation ?? ''}`
+}
+
 function mergeWithSituationExamples(
   prefixMatches: readonly PromptExample[],
   situationMatches: readonly PromptExample[],
@@ -432,11 +457,11 @@ function mergeWithSituationExamples(
   const seen = new Set<string>()
   const merged: PromptExample[] = []
   for (const item of [
-    ...prefixMatches.slice(0, 7),
+    ...prefixMatches.slice(0, 2),
     ...situationMatches,
-    ...prefixMatches.slice(7),
+    ...prefixMatches.slice(2),
   ]) {
-    if (merged.length >= 10) break
+    if (merged.length >= 3) break
     if (seen.has(item.prompt)) continue
     seen.add(item.prompt)
     merged.push(item)
@@ -596,12 +621,13 @@ export async function registerAutocomplete(
   ) => {
     const prefix = promptPrefix(input.text)
     if (!prefix) return warmSituationExamples(input, requestSignal)
-    const flightKey = `${input.sessionID}\0${prefix}`
+    const sitKey = situationCacheKey(input.sessionID, input.situation)
+    const contextKey = exampleKey(input)
+    const flightKey = `${contextKey}\0${prefix}`
     const pending = inFlight.get(flightKey)
     if (pending !== undefined) return pending
-    const hit = cachedPrefixExamples(input.sessionID, prefix, allowPrefixReuse)
+    const hit = cachedPrefixExamples(contextKey, prefix, allowPrefixReuse)
     if (hit !== undefined) return Promise.resolve(hit)
-    const sitKey = situationCacheKey(input.sessionID, input.situation)
     const cachedSituation = sitKey === undefined ? undefined : situationExamples.get(sitKey)
     const observed = revision
     const args = {
@@ -614,7 +640,7 @@ export async function registerAutocomplete(
         cachedSituation && cachedSituation.length > 0
           ? mergeWithSituationExamples(rawMatches, cachedSituation)
           : rawMatches
-      return storeSessionExamples(input.sessionID, prefix, observed, merged)
+      return storeSessionExamples(contextKey, prefix, observed, merged)
     })
   }
   // biome-ignore lint/complexity/useLiteralKeys: TypeScript requires bracket access for the host option index signature.
@@ -813,17 +839,22 @@ export async function registerAutocomplete(
     if (signal.aborted) throw error
     return error instanceof Error ? error.message : String(error)
   }
-  const suggest = async (input: SuggestInput, signal: AbortSignal): Promise<SuggestOutput> => {
-    if (input.mode === 'next') {
-      if (!input.sessionID) return { text: '' }
-      const pending = { sessionID: input.sessionID, prompt: suggestionPrompt(input, []) }
-      nextPrompts.add(pending)
-      const result = await context.session
-        .generate(pending, { signal })
-        .finally(() => nextPrompts.delete(pending))
-      return { ...normalizeSuggestions(result.text, input), ...(notice ? { notice } : {}) }
-    }
-    const matches = await getExamples(input, signal, true)
+  const suggestNext = async (input: SuggestInput, signal: AbortSignal): Promise<SuggestOutput> => {
+    if (!input.sessionID) return { text: '' }
+    const session = await context.session.get({ sessionID: input.sessionID })
+    if (session.revert) return normalizeSuggestions(await generate(input, [], signal), input)
+    const pending = { sessionID: input.sessionID, prompt: suggestionPrompt(input, []) }
+    nextPrompts.add(pending)
+    const result = await context.session
+      .generate(pending, { signal })
+      .finally(() => nextPrompts.delete(pending))
+    return { ...normalizeSuggestions(result.text, input), ...(notice ? { notice } : {}) }
+  }
+  const completeDraft = async (
+    input: SuggestInput,
+    matches: PromptExample[],
+    signal: AbortSignal,
+  ) => {
     signal.throwIfAborted()
     const stream = input.streamID ? { input, clientStreamID: input.streamID } : undefined
     const text = await generate(input, matches, signal, stream)
@@ -833,23 +864,24 @@ export async function registerAutocomplete(
       ...(notice ? { notice } : {}),
     }
   }
+  const suggest = async (input: SuggestInput, signal: AbortSignal): Promise<SuggestOutput> => {
+    if (input.mode === 'next') return suggestNext(input, signal)
+    const matches =
+      input.visibleOnly || input.afterCursor?.trim() ? [] : await getExamples(input, signal, true)
+    return completeDraft(input, matches, signal)
+  }
   const refine = async (input: RefineInput, signal: AbortSignal): Promise<SuggestOutput> => {
+    if (input.visibleOnly || input.afterCursor?.trim()) return { text: '' }
     if (input.mode !== 'typing' || !promptPrefix(input.text)) return { text: '' }
     if (
       !input.cachedSuggestion &&
-      examples.get(input.sessionID)?.prefix === promptPrefix(input.text)
+      examples.get(exampleKey(input))?.prefix === promptPrefix(input.text)
     )
       return { text: '' }
     const matches = await getExamples(input, signal)
     signal.throwIfAborted()
     if (matches.length === 0) return { text: '', ...(notice ? { notice } : {}) }
-    const stream = input.streamID ? { input, clientStreamID: input.streamID } : undefined
-    const text = await generate(input, matches, signal, stream)
-    return {
-      ...normalizeSuggestions(text, input),
-      refined: true,
-      ...(notice ? { notice } : {}),
-    }
+    return completeDraft(input, matches, signal)
   }
   const presenceBySession = new Map<string, SetPresenceInput['presence']>()
   const registration = await context.rpc.register(Autocomplete, {

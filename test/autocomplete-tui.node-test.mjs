@@ -1,9 +1,96 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import plugin from '../dist/tui.js'
+import plugin, { acceptSuggestion, buildPromptSnapshot } from '../dist/tui.js'
+import { AutocompleteController } from '../dist/src/autocomplete-controller.js'
+import { normalizeSuggestions } from '../dist/src/autocomplete.js'
 
 const UNAVAILABLE = { type: 'rpc.unavailable', message: 'RPC is unavailable: josxa.recall.autocomplete' }
 const settle = () => new Promise((resolve) => setImmediate(resolve))
+
+test('Right and word acceptance keep the last separator before an existing word', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const keys of [['all'], ['word', 'word']]) {
+    const editor = {
+      plainText: 'run before lunch',
+      cursorOffset: 4,
+      getTextRange(start, end) { return this.plainText.slice(start, end) },
+      insertText(chunk) {
+        this.plainText = this.plainText.slice(0, this.cursorOffset) + chunk + this.plainText.slice(this.cursorOffset)
+        this.cursorOffset += chunk.length
+      },
+    }
+    const controller = new AutocompleteController(
+      async (input) => normalizeSuggestions('{"continuation":"the tests "}', input),
+      () => {},
+    )
+    controller.update({ scope: 'home', sessionID: '', situation: '', text: 'run ', afterCursor: 'before lunch', mode: 'typing', eligible: true })
+    t.mock.timers.tick(150)
+    await settle()
+    for (const key of keys) acceptSuggestion(editor, controller, key)
+    assert.equal(editor.plainText, 'run the tests before lunch')
+    assert.equal(controller.preview, '')
+    controller.dispose()
+  }
+})
+
+test('undo restores the visible debrief, human prompt and next action even in a fork', () => {
+  const reply = `Config deployed.\n${'details '.repeat(900)}\nNeeds you: push the relay to the fork.`
+  const messages = [
+    { type: 'user', id: 'm_7', text: 'check the relay' },
+    { type: 'user', id: 'm_8', text: 'timer fired', metadata: { automation: {} } },
+    { type: 'user', id: 'm_8a', text: '↳ Loaded opencode-config ' },
+    { type: 'assistant', id: 'm_9', content: [{ type: 'text', text: reply }] },
+    { type: 'user', id: 'm_10', text: 'change the flag' },
+    { type: 'assistant', id: 'm_11', content: [{ type: 'text', text: 'Changing the flag.' }] },
+    { type: 'user', id: 'm_12', text: 'stop' },
+  ]
+  const session = { revert: { messageID: 'm_10' } }
+  const context = { data: {
+    session: { get: () => session, message: { list: () => messages }, status: () => 'idle' },
+    location: { default: () => undefined },
+  } }
+  const editor = { traits: {}, hasSelection: () => false, plainText: '', cursorOffset: 0, getTextRange: () => '' }
+  const state = buildPromptSnapshot(context, 'fork', editor)
+  assert.equal(state.scope, 'fork:m_9')
+  assert.equal(state.visibleOnly, true)
+  assert.equal(state.previousUser, 'check the relay')
+  assert.equal(state.recentUsers, undefined)
+  assert.equal(state.eligible, true)
+  assert.match(state.situation, /^Config deployed\./)
+  assert.match(state.situation, /push the relay to the fork\.$/)
+  assert.ok(state.situation.length <= 6000)
+  delete session.revert
+  const restored = buildPromptSnapshot(context, 'fork', editor)
+  assert.equal(restored.visibleOnly, undefined)
+  assert.equal(restored.situation, 'Changing the flag.')
+  assert.equal(restored.eligible, false)
+  session.fork = { sessionID: 'parent' }
+  assert.equal(buildPromptSnapshot(context, 'fork', editor).visibleOnly, true)
+})
+
+test('prompt splits at the native cursor before whitespace or another paragraph and respects menus', () => {
+  const context = { data: { location: { default: () => undefined } } }
+  const prefix = '界 [Image 1] Then, '
+  for (const tail of ['\n \t\n', '\n\nAlso keep this.', 'here']) {
+    const editor = {
+      traits: {}, plainText: prefix + tail, cursorOffset: prefix.length + 1,
+      getTextRange: (start, end) => {
+        assert.deepEqual([start, end], [0, prefix.length + 1])
+        return prefix
+      },
+      hasSelection: () => false,
+    }
+    const snapshot = () => buildPromptSnapshot(context, '', editor)
+    assert.equal(snapshot().text, prefix)
+    assert.equal(snapshot().afterCursor, tail)
+    assert.equal(snapshot().eligible, true)
+    editor.traits.capture = ['navigate']
+    assert.equal(snapshot().eligible, false)
+    editor.traits = {}
+    editor.hasSelection = () => true
+    assert.equal(snapshot().eligible, false)
+  }
+})
 
 async function advance(t, retries) {
   for (let retry = 0; retry < retries; retry++) {

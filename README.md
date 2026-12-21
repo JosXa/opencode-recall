@@ -95,13 +95,17 @@ pnpm run build
 
 ## Prompt autocomplete (opt in)
 
-Recall can show one dim suggestion at the end of the prompt. While you type, Recall
+<!-- Prompt behavior and controls from tui.tsx and src/autocomplete-*.ts -->
+
+Recall suggests text at the cursor. While you type, Recall
 pre-warms earlier human prompts with similar prefixes on word boundaries (throttled
 so fast typing stays light on CPU), then sends one recall-assisted request to
 `autocompleteModel` after a 150 ms typing pause and streams tokens straight into the
 ghost overlay as they arrive. Cached suggestions and prefetched continuations stay
 reusable across pauses. When a turn ends, the session's model suggests a short next
-action in the empty input. Suggestions stay outside the edit buffer until you accept
+action in the empty input. After `/undo`, Recall uses `autocompleteModel` with
+the visible conversation so reverted messages cannot steer the suggestion.
+Suggestions stay outside the edit buffer until you accept
 them. After 500 ms without typing, a small gray `•` pulses inside the caret cell while
 generation runs without an available suggestion. The dot hides as soon as the first
 streamed words appear. Its display delay is separate from autocomplete timing. Edits
@@ -151,27 +155,68 @@ After a heading or in a list, Recall can suggest up to three items instead. Pres
 **Right** to accept up to the model's nearest fork boundary (where a new idea or clause
 begins), falling back to one sentence or one list item including its line break and
 marker. Press **Escape** to dismiss the rest.
-Short prose replies start one background request before the first acceptance.
+When the prompt is empty, Recall waits for you to accept the suggestion before
+requesting more text. As you type, short prose replies start one background
+request before the first acceptance.
 Longer replies refill as you use the cached chunks.
 Adding, deleting, or replacing trailing spaces preserves the debounce deadline,
 active generation, and cached chunks. Other edits or dismissal cancel the background request.
 Superseded generations abort and close their upstream provider connections.
 **Ctrl+Right** or **Alt+Right** accepts one word. **Enter** submits only
-the text you have typed or accepted. Suggestions hide while selecting text,
-moving away from the end, using shell mode, or opening snippets and native menus.
-Suggestions wrap inside the prompt card using the available rows. Recall
+the text you have typed or accepted. Suggestions hide while you select text,
+use shell mode or open snippets and native menus.
+
+When you move into existing text, the arrow keys navigate until you edit the
+draft. Recall then uses both sides of the cursor to suggest a short insertion.
+It shows the suggestion inline if the rest of the line is blank and the
+suggestion fits. Otherwise, look for `↳` below the draft. Recall hides
+insertions too wide for that row. For example, accepting `tests` in
+`run the unit | before merging` inserts it at `|` and preserves ` before merging`.
+
+At the end of a draft, trailing spaces and blank lines can follow the cursor.
+Suggestions wrap inside the prompt using the available rows. Recall
 temporarily reserves extra input height within OpenCode's limit and restores it
 when the suggestion hides. Longer suggestions are clipped at that limit.
 
 Recall embeds the first 256 normalized characters of the draft and searches
 existing embeddings of human prompts, then reads original wording before snippet
-expansion. Retrieval runs alongside the first Luna call and never delays it.
-Cached examples inform the first call without a second generation. It excludes
+expansion. Recall reuses cached examples for the current turn. In a fork or
+after `/undo`, Recall skips examples so later messages from the original
+conversation cannot influence the completion. For ordinary drafts it excludes
 subagents, the active session, and known automated prompts. Typing generation
 sends the draft, preceding user message, recent assistant reply, and selected
 examples to the configured provider.
-The turn-end suggestion uses transient `session.generate` and adds no messages
-to history.
+An idle suggestion adds no messages to history.
+
+### Evaluate follow-up suggestions
+
+<!-- eval:autocomplete in package.json, scripts/evaluate-autocomplete.ts and scripts/autocomplete-intent.ts -->
+
+`prepare` samples one follow-up per conversation from local OpenCode V2
+history. It splits the first paragraph after a premise, a connector such as
+"so" or "but", or an opening sentence. It saves the visible context, the
+draft and the rest of the paragraph in `cases.json`. Recall keeps only
+examples it can also find in earlier submissions from other sessions.
+
+```sh
+dir="$HOME/.local/share/opencode-recall/evals/intent-v1"
+pnpm run eval:autocomplete prepare --output "$dir"
+pnpm run eval:autocomplete run --output "$dir" --name before
+# After changing the autocomplete prompt:
+pnpm run eval:autocomplete run --output "$dir" --name trial --compare before
+```
+
+Keep the directory private. `run` sends the context, examples and draft to
+Sonnet 5 through OpenCode. Sonnet 5.5 compares the suggestion with the hidden
+text: **2** for the same intent and constraints, **1** for a useful partial
+match, **0** for a miss or an empty suggestion. Each report includes reasons,
+the number of exact matches and how often the first four words matched.
+The replay uses the checkout's typing prompt and skips current `AGENTS.md`
+files because they may have changed since the conversation. Models can vary
+between runs. Use a new name for each run. Repeat an interrupted command to
+resume it. Comparisons require the same cases, judge and rubric.
+The provider plugin must expose `josxa.generate.<provider>`
+with `textWithCache` for `--model` and `textWithSystem` for `--judge`.
 
 To compare backends against held-out conversations, run
 `pnpm run benchmark:autocomplete prepare`, then

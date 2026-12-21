@@ -64,6 +64,7 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
   const formattingDispose = vi.fn(async () => {})
   const hookDispose = vi.fn(async () => {})
   const generate = vi.fn(async (_request: { prompt: string }) => ({ text: '{"continuation":"the tests"}' }))
+  const get = vi.fn(async (): Promise<{revert?: { messageID: string }}> => ({}))
   const next = vi.fn(async (input: { sessionID: string; prompt: string }) => {
     const event = { sessionID: input.sessionID, kind: 'generate', request: new Request('https://example.com/v1/responses', {
       method: 'POST', body: JSON.stringify({ input: [{ role: 'user', content: input.prompt }] }),
@@ -115,7 +116,7 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
       transform: async (callback: typeof transform) => { transform = callback; return { dispose: formattingDispose } },
       list: async () => { transform(editor); return { data: [model] } },
     },
-    session: { generate: next, hook: async (name: string, callback: typeof httpHook) => {
+    session: { get, generate: next, hook: async (name: string, callback: typeof httpHook) => {
       expect(name).toBe('http.request'); httpHook = callback; return { dispose: hookDispose }
     } },
     rpc,
@@ -125,7 +126,7 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
   const emitProviderDelta = (streamID: string, delta: string) => {
     for (const handler of providerDeltaHandlers) handler({ data: { streamID, delta } })
   }
-  return { ...handlers, generate, next, dispose, stop, model, requests, httpHook, providerText, providerTextWithSystem, providerTextWithCache, rpcIDs,
+  return { ...handlers, generate, next, get, dispose, stop, model, requests, httpHook, providerText, providerTextWithSystem, providerTextWithCache, rpcIDs,
     emitProviderDelta, emittedDeltas, emittedPresence, replay: () => transform(editor), formattingDispose, hookDispose }
 }
 const input: SuggestInput = { sessionID: 'ses_current', situation: 'Tests pass', text: 'run ', mode: 'typing' }
@@ -138,11 +139,11 @@ test('suggest retrieves history once and deduplicates concurrent warmExamples lo
   const worker = Promise.withResolvers<string>()
   vi.mocked(executeNodeWorker).mockReturnValue(worker.promise)
   try {
-    const warmed = h.warmExamples({ sessionID: input.sessionID, text: input.text }, call())
+    const warmed = h.warmExamples({ sessionID: input.sessionID, text: input.text, situation: input.situation }, call())
     const suggested = h.suggest(input, call())
     expect(executeNodeWorker).toHaveBeenCalledTimes(1)
     expect(executeNodeWorker).toHaveBeenCalledWith('/fixture', {
-      kind: 'prompt-examples', args: { prefix: 'run' }, context: { sessionID: 'ses_current' },
+      kind: 'prompt-examples', args: { prefix: 'run', situation: input.situation }, context: { sessionID: 'ses_current' },
     }, expect.any(AbortSignal))
     worker.resolve(JSON.stringify(examples))
     expect(await warmed).toEqual({ ready: true })
@@ -185,6 +186,43 @@ test('turn-end uses the session model and empty drafts never retrieve style', as
     expect((await h.requests[0]?.json()).text.format).toEqual(autocompleteFormat)
     expect(h.generate).not.toHaveBeenCalled()
     expect(executeNodeWorker).not.toHaveBeenCalled()
+  } finally { await h.stop() }
+})
+
+test('undo uses only the visible turn for idle generation instead of replaying hidden messages', async () => {
+  const h = await harness()
+  try {
+    h.get.mockResolvedValueOnce({ revert: { messageID: 'm_10' } })
+    h.generate.mockResolvedValueOnce({ text: '{"continuation":"push the relay to the fork"}' })
+    const result = await h.suggest({ ...input, situation: 'The relay is local.', text: '', mode: 'next' }, call())
+    expect(result.text).toBe('push the relay to the fork')
+    expect(h.generate.mock.calls[0]?.[0].prompt).toContain('The relay is local.')
+    expect(h.next).not.toHaveBeenCalled()
+  } finally { await h.stop() }
+})
+
+test('a repeated prefix after a turn change gets the current situation examples', async () => {
+  const h = await harness()
+  try {
+    vi.mocked(executeNodeWorker)
+      .mockResolvedValueOnce(JSON.stringify([{ prompt: 'publish the old branch' }]))
+      .mockResolvedValueOnce(JSON.stringify([{ prompt: 'update the docs' }]))
+    await h.suggest({ ...input, situation: 'The old branch is ready to publish.' }, call())
+    await h.suggest({ ...input, situation: 'The branch is live. Only the docs remain.' }, call())
+    const prompt = h.generate.mock.calls[1]?.[0].prompt
+    expect(prompt).toContain('update the docs')
+    expect(prompt).not.toContain('publish the old branch')
+  } finally { await h.stop() }
+})
+
+test('a fork cannot retrieve a later prompt from the source conversation', async () => {
+  const h = await harness()
+  try {
+    const fork = { ...input, visibleOnly: true }
+    await h.suggest(fork, call())
+    await h.refine(fork, call())
+    expect(executeNodeWorker).not.toHaveBeenCalled()
+    expect(h.generate.mock.calls[0]?.[0].prompt).toContain(input.situation)
   } finally { await h.stop() }
 })
 
@@ -317,7 +355,7 @@ test('empty-draft warmExamples caches situation matches so the first keystroke s
     vi.mocked(executeNodeWorker).mockReset()
     vi.mocked(executeNodeWorker)
       .mockResolvedValueOnce(JSON.stringify([{ prompt: 'situation-matched prompt' }]))
-      .mockResolvedValueOnce(JSON.stringify([{ prompt: 'prefix-matched prompt' }]))
+      .mockResolvedValueOnce(JSON.stringify([{ prompt: 'prefix-matched prompt' }, { prompt: 'second' }, { prompt: 'third' }]))
     expect(
       await h.warmExamples({ sessionID: 'ses_current', text: '', situation: longSituation }, call()),
     ).toEqual({ ready: true })

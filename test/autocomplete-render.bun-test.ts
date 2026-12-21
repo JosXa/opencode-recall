@@ -86,6 +86,46 @@ test('paints the generation dot in the caret cell', async () => {
   renderer.destroy()
 })
 
+test('a middle insertion never covers a later line or shifts the prompt', async () => {
+  const draft = '界 [Image 1] run \n\nalso lint'
+  const { renderer, editor, ghost, rows } = await mount(draft)
+  editor.cursorOffset = editor.editBuffer.measureText('界 [Image 1] run ')
+  const initial = await rows()
+  const height = editor.height
+  ghost.update(editor, 'the tests', false, 9, '\n\nalso lint')
+  expect((await rows()).slice(0, 3)).toEqual(['界 [Image 1] run the tests', '', 'also lint'])
+  expect(editor.height).toBe(height)
+  expect(editor.plainText).toBe(draft)
+  ghost.hide()
+  expect(await rows()).toEqual(initial)
+  renderer.destroy()
+})
+
+test('a same-line insertion previews separately and leaves the right side in place', async () => {
+  const { renderer, editor, ghost, rows } = await mount('run  before merging')
+  editor.cursorOffset = 4
+  await rows()
+  ghost.update(editor, 'the tests', false, 9, ' before merging')
+  expect((await rows()).slice(0, 2)).toEqual(['run  before merging', '↳ the tests'])
+  expect(editor.height).toBe(1)
+  editor.insertText('the tests')
+  ghost.hide()
+  expect(editor.plainText).toBe('run the tests before merging')
+  expect(editor.getTextRange(0, editor.cursorOffset)).toBe('run the tests')
+  renderer.destroy()
+})
+
+test('a wrapped suggestion uses trailing blank rows without adding them twice', async () => {
+  const { renderer, editor, ghost, rows } = await mount('Please review the\n\n')
+  editor.cursorOffset = 17
+  await rows()
+  ghost.update(editor, ' tests and check the changes.', false, 6, '\n\n')
+  expect((await rows()).slice(0, 3)).toEqual(['Please review the tests and', 'check the changes.', ''])
+  expect(editor.height).toBe(3)
+  expect(editor.plainText).toBe('Please review the\n\n')
+  renderer.destroy()
+})
+
 test('paints the next Right-arrow fragment brighter than the remaining ghost preview', async () => {
   const setup = await createTestRenderer({ width: 40, height: 6 })
   const box = new BoxRenderable(setup.renderer, { width: 35, flexDirection: 'column' })
