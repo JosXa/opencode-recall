@@ -17,7 +17,7 @@ import { HistorySources } from '../src/history-sources.js'
 import { type PromptExample, promptPrefix } from '../src/prompt-example.js'
 import { readTurns } from './autocomplete-corpus.js'
 import {
-  earlierExamples,
+  earlierExampleFilter,
   followUp,
   grade,
   rubric,
@@ -33,19 +33,24 @@ const { positionals, values } = parseArgs({
     sessions: { type: 'string', default: '2000' },
     name: { type: 'string' },
     compare: { type: 'string' },
+    history: { type: 'string', default: 'intent' },
     model: { type: 'string', default: 'claude/sonnet-5#none' },
     judge: { type: 'string', default: 'claude/sonnet-5.5#low' },
   },
 })
 if (!(values.output && ['prepare', 'run'].includes(positionals[0] ?? ''))) {
   throw new Error(
-    'Usage: pnpm run eval:autocomplete prepare --output <private-dir> [--cases 24] or run --output <private-dir> --name <run> [--compare <run>]',
+    'Usage: pnpm run eval:autocomplete prepare --output <private-dir> [--cases 24] or run --output <private-dir> --name <run> [--compare <run>] [--history none|style|intent]',
   )
 }
 const dir = resolve(values.output)
 const casesPath = join(dir, 'cases.json')
 const exec = promisify(execFile)
 const digest = (value: string) => createHash('sha256').update(value).digest('hex')
+if (!['none', 'style', 'intent'].includes(values.history)) throw new Error('Unknown --history mode')
+const styleOnly =
+  'History examples show writing style only. Match the human’s brevity, language and casing. Ignore their topics, commands and names.'
+const system = typingSystemPrompt(undefined, values.history === 'intent' ? undefined : styleOnly)
 
 interface Case {
   id: string
@@ -83,11 +88,12 @@ async function prepare() {
         previousUser: users.at(-1) ?? '',
         recentUsers: users.slice(0, -1).map((s) => s.slice(0, 500)),
       }
-      const matches = await history.promptExamples(promptPrefix(text), target.session, provider, {
+      const examples = await history.promptExamples(promptPrefix(text), target.session, provider, {
         directory: target.directory,
         situation: input.situation,
+        at: target.time,
+        include: earlierExampleFilter(turns, target),
       })
-      const examples = earlierExamples(matches, turns, target)
       cases.push({ id: target.id, kind, input, examples, expected })
     }
   } finally {
@@ -126,7 +132,7 @@ async function evaluate(
 ) {
   const context = typingTurnContext(input)
   const draft = typingDraftPrompt(input, examples)
-  const raw = await generate(values.model, typingSystemPrompt(), draft, context)
+  const raw = await generate(values.model, system, draft, context)
   const { suggestion, invalid } = completion(raw, input)
   const result = { id, kind, suggestion, ...wording(expected, suggestion) }
   if (invalid) return { ...result, score: 0, reason: 'Malformed completion' }
@@ -198,6 +204,9 @@ async function run() {
   const path = runPath(values.name)
   const data = await readFile(casesPath, 'utf8')
   const cases = JSON.parse(data) as Case[]
+  if (values.history === 'none') {
+    for (const item of cases) item.examples = []
+  }
   const corpus = digest(data)
   const judge = values.judge
   const grading = digest(rubric)
@@ -220,11 +229,11 @@ async function run() {
   }
   const prompt = digest(
     JSON.stringify([
-      typingSystemPrompt(),
+      system,
       ...cases.map((c) => [typingTurnContext(c.input), typingDraftPrompt(c.input, c.examples)]),
     ]),
   )
-  const meta = { corpus, model: values.model, judge, grading, prompt }
+  const meta = { corpus, model: values.model, judge, grading, prompt, history: values.history }
   const saved = existsSync(path)
     ? (JSON.parse(await readFile(path, 'utf8')) as typeof meta & { rows: Result[] })
     : undefined

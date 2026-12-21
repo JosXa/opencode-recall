@@ -178,9 +178,16 @@ Suggestions wrap inside the prompt using the available rows. Recall
 temporarily reserves extra input height within OpenCode's limit and restores it
 when the suggestion hides. Longer suggestions are clipped at that limit.
 
-Recall embeds the first 256 normalized characters of the draft and searches
-existing embeddings of human prompts, then reads original wording before snippet
-expansion. Recall reuses cached examples for the current turn. In a fork or
+Recall searches for earlier prompts that resemble the first 256 normalized
+characters of the draft. It also looks for what you wrote after similar
+assistant replies. When both searches find enough matches, Recall sends two
+draft matches and one distinct follow-up. The model uses these examples to
+predict your next request and wording. An earlier approval gives no permission
+to act in the current conversation.
+
+Recall uses your wording before snippet expansion. It strips quoted lines,
+image markers and skill notices, then skips short acknowledgements, links,
+fenced code and examples longer than 400 characters. In a fork or
 after `/undo`, Recall skips examples so later messages from the original
 conversation cannot influence the completion. For ordinary drafts it excludes
 subagents, the active session, and known automated prompts. Typing generation
@@ -196,7 +203,8 @@ An idle suggestion adds no messages to history.
 history. It splits the first paragraph after a premise, a connector such as
 "so" or "but", or an opening sentence. It saves the visible context, the
 draft and the rest of the paragraph in `cases.json`. Recall keeps only
-examples it can also find in earlier submissions from other sessions.
+examples it can also find in submissions from other sessions at least 30
+seconds before the draft. It excludes copies of the hidden continuation.
 
 ```sh
 dir="$HOME/.local/share/opencode-recall/evals/intent-v1"
@@ -204,6 +212,17 @@ pnpm run eval:autocomplete prepare --output "$dir"
 pnpm run eval:autocomplete run --output "$dir" --name before
 # After changing the autocomplete prompt:
 pnpm run eval:autocomplete run --output "$dir" --name trial --compare before
+```
+
+To measure the effect of history, run the same cases with three settings.
+`none` omits examples. `style` and `intent` use the same examples. `style`
+limits their use to wording. The default, `intent`, also uses your past
+choices to predict what you might ask for next.
+
+```sh
+pnpm run eval:autocomplete run --output "$dir" --name none --history none
+pnpm run eval:autocomplete run --output "$dir" --name style --history style
+pnpm run eval:autocomplete run --output "$dir" --name intent --compare style
 ```
 
 Keep the directory private. `run` sends the context, examples and draft to

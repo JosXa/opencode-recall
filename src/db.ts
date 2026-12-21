@@ -691,10 +691,14 @@ export class HistoryDatabase {
         `)
         .get(messageId)
       if (row) {
-        const data = JSON.parse(row.data) as { agents?: unknown; text?: string }
+        const data = JSON.parse(row.data) as {
+          agents?: unknown
+          text?: string
+          metadata?: Record<string, unknown>
+        }
         // The host composer sends agents, including an empty list. This is an
         // authorship proxy for old history, not a guarantee about API clients.
-        if (!Array.isArray(data.agents)) return
+        if (!Array.isArray(data.agents) || (data.metadata && 'automation' in data.metadata)) return
         const text = submittedPrompt(row.data, data.text ?? '')
         return isHumanPrompt(text) ? text : undefined
       }

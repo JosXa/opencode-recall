@@ -7,7 +7,7 @@ import { autocompleteErrorMessage, type SuggestInput } from '../src/autocomplete
 import { normalizeSuggestion, normalizeSuggestions, suggestionPrompt } from '../src/autocomplete.js'
 import { HistoryDatabase } from '../src/db.js'
 import { HistorySources } from '../src/history-sources.js'
-import { submittedText } from '../src/prompt-example.js'
+import { exampleText, mergePromptExamples, submittedText } from '../src/prompt-example.js'
 import { Database } from '../src/sqlite.js'
 
 const snapshot = (text = 'run ', extra: Partial<PromptSnapshot> = {}): PromptSnapshot => ({
@@ -879,6 +879,21 @@ test('typing includes the original preceding question and does not reuse another
   controller.dispose()
 })
 
+test('history keeps the human follow-up and discards quoted replies, pasted material and empty reactions', () => {
+  expect(exampleText('↳ Loaded review\n> The tests passed.\n\n[Image 1] commit and push')).toBe('commit and push')
+  expect(exampleText('try another approach ↳ Loaded opencode-db')).toBe('try another approach')
+  for (const prompt of ['[Image 1]', '> let us deploy', 'ok!', 'continue', 'sounds good', 'https://example.org/1', '```sh\nrun it\n```', 'a '.repeat(220)]) {
+    expect(exampleText(prompt)).toBeUndefined()
+  }
+})
+
+test('the top three examples include a distinct follow-up to a similar reply', () => {
+  const drafts = ['run tests', 'run lint', 'run both'].map(prompt => ({ prompt }))
+  const replies = [{ prompt: 'run tests' }, { prompt: 'open a PR' }]
+  expect(mergePromptExamples(drafts, replies)).toEqual([drafts[0], drafts[1], replies[1]])
+  expect(mergePromptExamples(drafts, [])).toEqual(drafts)
+})
+
 test('native history finds original human prompts through synthetic turns and federates safely', async () => {
   const root = mkdtempSync(join(tmpdir(), 'recall-autocomplete-'))
   const path = join(root, 'history.db')
@@ -895,6 +910,9 @@ test('native history finds original human prompts through synthetic turns and fe
       ('msg_reply', 'ses_past', 'assistant', 1, 1, 1, '{"content":[{"type":"text","text":"Tests pass"}]}'),
       ('msg_idle', 'ses_past', 'idle', 2, 1, 1, '{}'),
       ('msg_user', 'ses_past', 'user', 3, 2, 2, '{"agents":[],"text":"Expanded review","metadata":{"opencode-snippets:submitted":{"text":"#review then commit"}}}'),
+      ('msg_noise', 'ses_past', 'user', 4, 3, 3, '{"agents":[],"text":"[Image 1]"}'),
+      ('msg_bot', 'ses_past', 'user', 5, 4, 4, '{"agents":[],"text":"#review then deploy","metadata":{"automation":{}}}'),
+      ('msg_later', 'ses_past', 'user', 6, 80000, 80000, '{"agents":[],"text":"#review another change"}'),
       ('msg_auto_reply', 'ses_auto', 'assistant', 1, 1, 1, '{"content":[{"type":"text","text":"Tests pass"}]}'),
       ('msg_auto_user', 'ses_auto', 'user', 2, 2, 2, '{"text":"automated message"}'),
       ('msg_current_reply', 'ses_current', 'assistant', 1, 1, 1, '{"content":[{"type":"text","text":"Tests pass"}]}'),
@@ -910,6 +928,7 @@ test('native history finds original human prompts through synthetic turns and fe
   try {
     expect(db.humanPrompt('msg_user')).toBe('#review then commit')
     expect(db.humanPrompt('msg_auto_user')).toBeUndefined()
+    expect(db.humanPrompt('msg_bot')).toBeUndefined()
     expect(db.humanPrompt('msg_reply')).toBeUndefined()
     await history.sync(provider)
     const ordinary = await history.search('Tests pass', { limit: 40, excludeSubagents: true }, { semantic: true, lexical: false, sync: false }, provider)
@@ -917,9 +936,10 @@ test('native history finds original human prompts through synthetic turns and fe
     await expect(history.promptExamples('#review', 'fixture::ses_current', {
       model: provider.model, embed: async () => { throw new Error('Ollama unavailable') },
     })).rejects.toThrow(/lexical/i)
-    expect(await history.promptExamples('#review', 'fixture::ses_current', provider)).toEqual([
+    expect(await history.promptExamples('#review', 'fixture::ses_current', provider, { at: 70_000 })).toEqual([
       { prompt: '#review then commit' },
     ])
+    expect(await history.promptExamples('#review', 'fixture::ses_current', provider)).toContainEqual({ prompt: '#review another change' })
   } finally { history.close(); db.close(); source.close(); rmSync(root, { recursive: true, force: true }) }
 })
 

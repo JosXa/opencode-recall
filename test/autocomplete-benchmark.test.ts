@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Database } from '../src/sqlite.js'
 import { assistantText, deduplicate, isHumanPrompt, originalPrompt, rankPairs, readPairs, scoreCompletion, type PromptPair } from '../scripts/autocomplete-corpus.js'
-import { earlierExamples, followUp, grade, sampleTurns, wording } from '../scripts/autocomplete-intent.js'
+import { earlierExampleFilter, followUp, grade, sampleTurns, wording } from '../scripts/autocomplete-intent.js'
 
 const pair = (id: string, time: number, session = id): PromptPair => ({ id, time, session, source: 'v2', directory: '/test', prompt: 'run the tests', situation: 'The changes are ready.' })
 
@@ -90,10 +90,12 @@ test('hold out the actual consequence while keeping the exact premise and cursor
 })
 
 test('only earlier examples from other sessions survive, excluding copies of the reference', () => {
-  const target = pair('held', 50)
+  const target = pair('held', 50_000)
   const past = { ...pair('1', 1), prompt: 'what is the plan?' }
-  const turns = [past, { ...pair('2', 10, 'held'), prompt: 'same session' }, { ...pair('3', 51), prompt: 'future' }, pair('4', 12)]
-  expect(earlierExamples(turns, turns, target)).toEqual([past])
+  const turns = [past, { ...pair('2', 10, 'held'), prompt: 'same session' }, { ...pair('3', 51_000), prompt: 'future' }, pair('4', 12),
+    { ...pair('5', 1), prompt: 'run [Image 1] the tests' }, { ...pair('6', 49_999), prompt: 'too recent' }]
+  const include = earlierExampleFilter(turns, target)
+  expect(turns.filter((p) => include(p.prompt))).toEqual([past])
 })
 
 test('sampling is independent of the read order and caps each conversation at one case', () => {

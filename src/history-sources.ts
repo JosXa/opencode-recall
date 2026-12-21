@@ -11,7 +11,7 @@ import {
 import type { EmbeddingProvider } from './embedding.js'
 import { normalizeWindow } from './normalizer.js'
 import { digestSession, type PassageSelection, type SessionDigest } from './passages.js'
-import type { PromptExample } from './prompt-example.js'
+import { exampleText, mergePromptExamples, type PromptExample } from './prompt-example.js'
 import { estimateDigestTokens, type ScannedSession, sessionDigestText } from './scan.js'
 import { rankSearchRows } from './search.js'
 import { RecallSidecarIndex, type SyncOptions, type SyncResult } from './sidecar.js'
@@ -129,6 +129,8 @@ export class HistorySources {
     context: {
       readonly directory?: string | undefined
       readonly situation?: string | undefined
+      readonly at?: number
+      readonly include?: (prompt: string) => boolean
     } = {},
   ): Promise<PromptExample[]> {
     const trimmedPrefix = prefix.trim()
@@ -141,7 +143,7 @@ export class HistorySources {
       hasSituation ? situationTail : '',
       provider,
     )
-    const now = Date.now()
+    const now = context.at ?? Date.now()
     const baseOptions: SearchOptions = {
       limit: 40,
       excludeSubagents: true,
@@ -181,7 +183,16 @@ export class HistorySources {
         )
       }
     }
-    return mergePromptExamples(prefixScored, situationScored)
+    const ranked = (scores: Map<string, number>) => {
+      const prompts = new Set<string>()
+      for (const [raw] of [...scores].sort((a, b) => b[1] - a[1])) {
+        if (context.include && !context.include(raw)) continue
+        const prompt = exampleText(raw)
+        if (prompt) prompts.add(prompt)
+      }
+      return [...prompts].map((prompt) => ({ prompt }))
+    }
+    return mergePromptExamples(ranked(prefixScored), ranked(situationScored))
   }
 
   public async search(
@@ -712,26 +723,4 @@ function collectSituationExamples(
     collected += 1
     if (collected >= 8) break
   }
-}
-
-function mergePromptExamples(
-  prefixScored: ReadonlyMap<string, number>,
-  situationScored: ReadonlyMap<string, number>,
-): PromptExample[] {
-  const topPrefix = [...prefixScored.entries()].sort((left, right) => right[1] - left[1])
-  const topSituation = [...situationScored.entries()].sort((left, right) => right[1] - left[1])
-  const ordered = [
-    ...topPrefix.slice(0, 7).map(([prompt]) => prompt),
-    ...topSituation.map(([prompt]) => prompt),
-    ...topPrefix.slice(7).map(([prompt]) => prompt),
-  ]
-  const seen = new Set<string>()
-  const examples: PromptExample[] = []
-  for (const prompt of ordered) {
-    if (examples.length >= 10) break
-    if (seen.has(prompt)) continue
-    seen.add(prompt)
-    examples.push({ prompt: prompt.slice(0, 400) })
-  }
-  return examples
 }

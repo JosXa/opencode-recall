@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { PromptExample } from '../src/prompt-example.js'
+import { exampleText } from '../src/prompt-example.js'
 import { compact, deduplicate, type PromptPair } from './autocomplete-corpus.js'
 
 const boundaries = [
@@ -60,20 +60,17 @@ export function sampleTurns(turns: readonly PromptPair[], count: number) {
   return sample.slice(0, count)
 }
 
-export function earlierExamples(
-  matches: readonly PromptExample[],
-  turns: readonly PromptPair[],
-  target: PromptPair,
-) {
+export function earlierExampleFilter(turns: readonly PromptPair[], target: PromptPair) {
   const prior = new Set(
     turns
-      .filter((p) => p.time < target.time && p.session !== target.session)
-      .map((p) => p.prompt.slice(0, 400)),
+      .filter((p) => p.time < target.time - 30_000 && p.session !== target.session)
+      .map((p) => p.prompt),
   )
   const answer = compact(followUp(target.prompt)?.expected ?? target.prompt).toLowerCase()
-  return matches
-    .filter(({ prompt }) => prior.has(prompt) && !compact(prompt).toLowerCase().includes(answer))
-    .slice(0, 3)
+  return (prompt: string) =>
+    prior.has(prompt) &&
+    !compact(prompt).toLowerCase().includes(answer) &&
+    !compact(exampleText(prompt) ?? '').toLowerCase().includes(answer)
 }
 
 export function wording(expected: string, suggestion: string) {

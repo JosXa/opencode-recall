@@ -22,6 +22,39 @@ export function isHumanPrompt(text: string): boolean {
   )
 }
 
+const acknowledgement =
+  /^(?:ok(?:ay)?|yes|no|sure|continue|thanks|go ahead|sounds good|do it)[.!\s]*$/iu
+const pastedMaterial = /https?:\/\/|```|<[\w-]+[ >]|\[Pasted text/iu
+const letter = /\p{L}/u
+
+export function exampleText(raw: string): string | undefined {
+  const text = raw
+    .replace(/^[ \t]*>.*$/gmu, '')
+    .replace(/↳ Loaded [\w-]+|\[Image \d+\]/giu, '')
+    .trim()
+  if (
+    !isHumanPrompt(text) ||
+    text.length > 400 ||
+    pastedMaterial.test(text) ||
+    acknowledgement.test(text) ||
+    text.split(whitespace).filter((word) => letter.test(word)).length < 2
+  )
+    return
+  return text
+}
+
+export function mergePromptExamples(
+  prefix: readonly PromptExample[],
+  situation: readonly PromptExample[],
+): PromptExample[] {
+  const prompts = new Set<string>()
+  for (const item of [...prefix.slice(0, 2), ...situation, ...prefix.slice(2)]) {
+    prompts.add(item.prompt)
+    if (prompts.size === 3) break
+  }
+  return [...prompts].map((prompt) => ({ prompt }))
+}
+
 export function submittedPrompt(data: string, fallback: string): string {
   const parsed = JSON.parse(data) as { metadata?: Record<string, unknown> }
   return submittedText(parsed.metadata, fallback)
