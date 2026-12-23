@@ -151,10 +151,12 @@ settings.
 
 The preview shows up to three sentences, with the next **Right**-arrow fragment shaded
 brighter than the rest of the preview so the stopping point is visible at a glance.
-After a heading or in a list, Recall can suggest up to three items instead. Press
-**Right** to accept up to the model's nearest fork boundary (where a new idea or clause
-begins), falling back to one sentence or one list item including its line break and
-marker. Press **Escape** to dismiss the rest.
+Press **Right** to accept the brighter phrase. The model marks places where you
+might change direction, such as before a condition or another action. For example,
+after `Wait`, one press can add ` for the build to finish` and the next can add
+` before merging.` After a heading or in a list, Recall can suggest up to three items.
+**Right** accepts one whole item, including its line break and marker.
+Press **Escape** to dismiss the rest.
 When the prompt is empty, Recall waits for you to accept the suggestion before
 requesting more text. As you type, short prose replies start one background
 request before the first acceptance.

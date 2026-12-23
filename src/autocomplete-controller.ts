@@ -59,6 +59,8 @@ const leadingSpaces = /^ +/u
 const leadingClausePunct = /^[,;.!?]+\s*/u
 const trailingClausePunct = /[,;.!?]+$/u
 const wordBoundary = /\s/u
+const clauseBreak = /[,;](?=\s+\S)/u
+const finalPunctuation = /^[,;.!?]+\s*$/u
 const sentences = new Intl.Segmenter(undefined, { granularity: 'sentence' })
 
 function separatingSpace(text: string, prefix: string): boolean {
@@ -240,21 +242,32 @@ export class AutocompleteController {
     const state = this.#snapshot
     const candidate = this.#candidate
     if (!(state?.eligible && candidate && this.#compatible(state))) return ''
-    if (state.afterCursor?.trim()) return this.suffix
-    if (candidate.mode !== 'typing' || inListItem(candidate.text)) return this.sentence
+    if (inListItem(candidate.text)) return state.afterCursor?.trim() ? this.suffix : this.sentence
     const start = state.text.length
     const remaining = candidate.text.slice(start)
     if (!remaining) return ''
     const lead = leadingClausePunct.exec(remaining)?.[0].length ?? 0
     const bodyStart = start + lead
-    const rawSentenceEnd = this.#sentenceEndAfter(candidate.text, bodyStart)
+    const rawSentenceEnd = state.afterCursor?.trim()
+      ? candidate.text.length
+      : this.#sentenceEndAfter(candidate.text, bodyStart)
     const sentenceEnd =
       rawSentenceEnd < candidate.text.length
         ? trimTrailingPunctEnd(candidate.text, bodyStart, rawSentenceEnd)
         : rawSentenceEnd
-    const nextFork = candidate.forks.find((fork) => fork > bodyStart && fork < sentenceEnd)
-    const end = nextFork ?? sentenceEnd
-    return candidate.text.slice(start, end)
+    const nextFork = candidate.forks.find(
+      (fork) =>
+        fork > bodyStart &&
+        fork < sentenceEnd &&
+        !finalPunctuation.test(candidate.text.slice(fork, sentenceEnd)),
+    )
+    const clause = clauseBreak.exec(candidate.text.slice(bodyStart, sentenceEnd))
+    const end = Math.min(nextFork ?? sentenceEnd, clause ? bodyStart + clause.index : sentenceEnd)
+    const keepSpace =
+      state.afterCursor &&
+      !wordBoundary.test(state.afterCursor[0] ?? '') &&
+      candidate.text[end] === ' '
+    return candidate.text.slice(start, keepSpace ? end + 1 : end)
   }
 
   #sentenceEndAfter(text: string, from: number): number {
@@ -567,14 +580,7 @@ export class AutocompleteController {
   #showResult(state: PromptSnapshot, result: SuggestOutput): void {
     this.#remember(state, result)
     const current = this.#snapshot ?? state
-    this.#remember(
-      current,
-      {
-        ...result,
-        text: rebaseText(result.text, state.text, current.text),
-      },
-      separatingSpace(result.text, state.text),
-    )
+    this.#carryCached(state, current)
     this.#candidate = {
       ...rebaseCandidate(makeCandidate(state, result), state.text, current.text),
       mode: current.mode,
@@ -583,13 +589,13 @@ export class AutocompleteController {
   }
 
   #carryCached(from: PromptSnapshot, to: PromptSnapshot): void {
+    if (from.text === to.text) return
     const cached = this.#cache.get(cacheKey(from))
-    if (cached)
-      this.#remember(
-        to,
-        { ...cached, text: rebaseText(cached.text, from.text, to.text, cached.separator) },
-        cached.separator,
-      )
+    if (!cached) return
+    const text = rebaseText(cached.text, from.text, to.text, cached.separator)
+    const delta = text.length - cached.text.length
+    const forks = cached.forks?.map((fork) => fork + delta)
+    this.#remember(to, { ...cached, text, ...(forks ? { forks } : {}) }, cached.separator)
   }
 
   #cancel(): void {
@@ -674,14 +680,7 @@ export class AutocompleteController {
       .then((result) => {
         if (task.controller.signal.aborted || this.#prefetch !== task) return
         this.#remember(future, result)
-        this.#remember(
-          { ...future, text: task.text },
-          {
-            ...result,
-            text: rebaseText(result.text, future.text, task.text),
-          },
-          separatingSpace(result.text, future.text),
-        )
+        this.#carryCached(future, { ...future, text: task.text })
         this.#append(future, result, task.text)
       })
       .catch((error: unknown) => {

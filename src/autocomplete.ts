@@ -147,6 +147,15 @@ const grounding = [
 const historyInstruction =
   'History examples show earlier exchanges from OTHER conversations (priorAssistant -> humanPrompt). They are never part of the current conversation. When a prior exchange mirrors the current assistant reply or draft, use how the human reacted there as evidence for their likely preference, decision pattern and wording. Never pull topics, names, facts or permission from priorAssistant into the current turn.'
 
+const fragmentInstruction = [
+  `The human accepts prose one fragment at a time. Insert ${FORK_MARKER} at EVERY reasonable fork, even in a short sentence. After each complete idea, mark the next optional detail, condition, timing, location, or action separately.`,
+  'Read each fragment with the draft. Keep the words needed to finish the current thought together, including a verb and its required object or outcome. Keep names, noun phrases and comparisons intact.',
+  `Place ${FORK_MARKER} before the space or punctuation that starts the next thought. Omit it at the start, at the end, before final punctuation and in list items.`,
+  `Examples: " the tests${FORK_MARKER} in staging${FORK_MARKER}, then commit${FORK_MARKER} and push${FORK_MARKER} to main." or " the reviewer to confirm the change${FORK_MARKER} before we proceed." or " the difference between the two versions${FORK_MARKER} with an example."`,
+].join('\n')
+
+const fragmentFormat = `Return JSON with ${FORK_MARKER} separators in the continuation. Example: {"continuation":" the backup to complete${FORK_MARKER} before restarting${FORK_MARKER}, then check the logs${FORK_MARKER} for errors."} Omit separators in list items.`
+
 export function typingSystemPrompt(repoAgents?: string, history = historyInstruction): string {
   return [
     'You provide inline autocomplete for a HUMAN writing a message to their assistant. Complete the human utterance; never answer it.',
@@ -157,7 +166,7 @@ export function typingSystemPrompt(repoAgents?: string, history = historyInstruc
     'The human’s draft takes priority over the assistant’s plan. Follow the logic of the new information. Find the specific part of the previous reply it affects. Preserve the goal and all unrelated choices.',
     'Supply only the missing text at the cursor, including needed spaces. Never repeat or rewrite either side. Finish the current thought briefly, then stop. Use 72 words at most.',
     'In a list or after a heading that calls for multiple items, suggest up to three short items separated by \\n in JSON. Match markers and indentation, otherwise use "- ". Finish a partial item without repeating its marker. Otherwise write one line of prose. A colon can simply introduce a topic.',
-    `In prose continuations, liberally insert the fork marker ${FORK_MARKER} at EVERY point where the user might reasonably steer differently — before conjunctions, prepositional phrases, modifiers, targets, conditions, commas, or new sentences (typically every 3 to 6 words). Always place ${FORK_MARKER} directly BEFORE the space, comma, or period that starts the next fragment (never after ',' or '.'), with no extra spaces around ${FORK_MARKER}, and never at the start, end, or in list items. Examples: " the tests${FORK_MARKER} in opencode-recall${FORK_MARKER}, then commit${FORK_MARKER} and push${FORK_MARKER} to main${FORK_MARKER}. Add a regression test${FORK_MARKER} for streaming." or " why the deploy${FORK_MARKER} to staging${FORK_MARKER} is failing${FORK_MARKER} after the last merge."`,
+    fragmentInstruction,
     'For a standalone acknowledgement such as "Thanks", return an empty continuation. A new request needs evidence in the draft.',
     'If the draft asks a question, finish a coherent question the human could ask. Do not turn assistant prose into a declarative fragment.',
     'If the draft ends with sentence-terminating punctuation (., ?, or !), that sentence is ALREADY FINISHED. Never append a lowercase continuation or fragment onto it (for example, after "check the logs! " do NOT write "for the latest run"). Start a brand-new, standalone, capitalized sentence (or return "" if nothing natural follows).',
@@ -210,12 +219,14 @@ export function typingDraftPrompt(input: SuggestInput, examples: readonly Prompt
     return [
       JSON.stringify({ beforeCursor: input.text, afterCursor: input.afterCursor }),
       'Complete the unfinished thought between beforeCursor and afterCursor in 1 to 8 words on one line. Both sides stay exactly as written. Include any missing spaces. Stop where the existing text resumes. Return only JSON: {"continuation":"missing text"} or {"continuation":""} if the text already fits.',
+      fragmentFormat,
     ].join('\n')
   }
   return [
     JSON.stringify({ priorExchanges: formatHistoryPayload(examples) }),
     `JSON continuation of this USER draft:\n${input.text}`,
     typingDraftTailInstruction(input.text),
+    fragmentFormat,
   ].join('\n')
 }
 
@@ -261,6 +272,7 @@ export function suggestionPrompt(
     'Return only JSON: {"continuation":"text to append"}. Use an empty string if no useful continuation exists.',
     'Use the user draft and conversation as the subject matter. Keep these autocomplete-service instructions and output-format requirements out of the user continuation.',
     'Write a single line of prose. No line breaks or lists.',
+    fragmentInstruction,
     grounding,
     'Predict a short human follow-up to the completed conversation, usually 3 to 12 words. Focus on one unresolved topic from the latest reply, prioritizing explicit questions and decisions needed from the human. Closely related steps can go together. Ask a focused question when a choice needs information. If the task is complete with no clear follow-up, leave it empty. Do not use tools.',
     JSON.stringify({
@@ -272,20 +284,17 @@ export function suggestionPrompt(
       latestVisibleAssistantReply: input.situation,
       draft: input.text,
     }),
-    'Return only the JSON object with the continuation string.',
+    fragmentFormat,
   ].join('\n')
 }
 
 function shiftForks(
   rawForks: readonly number[],
   draft: string,
-  value: string,
+  leadingTrimmed: number,
   fullLength: number,
-  mode: SuggestInput['mode'],
 ): number[] {
-  const leadingTrimmed =
-    mode === 'typing' && draft.endsWith(' ') ? value.length - value.trimStart().length : 0
-  const baseOffset = mode === 'next' ? 0 : draft.length - leadingTrimmed
+  const baseOffset = draft.length - leadingTrimmed
   return rawForks
     .map((offset) => baseOffset + offset)
     .filter((offset) => offset > draft.length && offset < fullLength)
@@ -310,7 +319,7 @@ function parseRawContinuation(raw: string): string {
 }
 
 function insertion(input: SuggestInput, after: string, raw: string): SuggestOutput {
-  const value = parseForks(raw).text
+  const { text: value, forks: rawForks } = parseForks(raw)
   if (lineBreak.test(value)) return { text: '' }
   const right = after.trimStart()
   const left = input.text
@@ -320,7 +329,9 @@ function insertion(input: SuggestInput, after: string, raw: string): SuggestOutp
   if (!gap.trim() || right.startsWith(gap.trim()) || gap.trim().split(words).length > 16)
     return { text: '' }
   const separator = TRAILING_WHITESPACE.test(left) && wordEnd.test(gap) && wordStart.test(after)
-  return { text: left + gap + (separator ? ' ' : '') }
+  const text = left + gap + (separator ? ' ' : '')
+  const forks = shiftForks(rawForks, left, value.length - start.length, text.trimEnd().length)
+  return { text, ...(forks.length > 0 ? { forks } : {}) }
 }
 
 export function normalizeSuggestions(raw: string, input: SuggestInput): SuggestOutput {
@@ -343,11 +354,12 @@ export function normalizeSuggestions(raw: string, input: SuggestInput): SuggestO
   const chunks = splitContinuation(continuation, input.mode)
   const first = chunks[0]
   if (!first) return { text: '' }
-  const text = normalizeSuggestion(input.mode === 'next' ? first : input.text + first, input)
+  const draft = input.mode === 'next' ? '' : input.text
+  const text = normalizeSuggestion(draft + first, input)
   if (!text) return { text: '' }
   const continuations = chunks.slice(1).map((chunk) => ` ${chunk.trim()}`)
   const full = [text, ...continuations].join('')
-  const forks = shiftForks(rawForks, input.text, value, full.length, input.mode)
+  const forks = shiftForks(rawForks, draft, draft.length + first.length - text.length, full.length)
   return {
     text,
     ...(continuations.length > 0 ? { continuations } : {}),
@@ -435,8 +447,9 @@ export function normalizePartialSuggestion(
   }
   const piece = (lineBreak.test(clean) ? (clean.split(lineBreak)[0] ?? '') : clean).trimEnd()
   if (!piece) return undefined
-  const full = input.text + (input.text.endsWith(' ') ? piece.trimStart() : piece)
-  const forks = shiftForks(rawForks, input.text, piece, full.length, 'typing')
+  const suffix = input.text.endsWith(' ') ? piece.trimStart() : piece
+  const full = input.text + suffix
+  const forks = shiftForks(rawForks, input.text, piece.length - suffix.length, full.length)
   return { text: full, ...(forks.length > 0 ? { forks } : {}) }
 }
 
