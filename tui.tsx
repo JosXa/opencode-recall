@@ -322,6 +322,7 @@ function mountAutocomplete(context: Plugin.Context) {
         // Read edited text after the host handles the key, without waiting
         // for the fallback poll; trailing-space edits keep the pulse running.
         queueMicrotask(() => {
+          if (editor?.isDestroyed || ghost.isDestroyed) return
           if (editor?.plainText === text) indicator.edited(performance.now())
           sync()
         })
