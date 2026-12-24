@@ -197,8 +197,11 @@ test('streaming updates ghost text live before completion and ignores stale stre
   expect(controller.generating).toBe(true)
   controller.stream(streamID!, 'Review the changes')
   expect(controller.suffix).toBe('the changes')
-  pending.resolve({ ...output('Review the changes for bugs.'), refined: true })
+  controller.stream(streamID!, 'Review the changes for bugs', [18])
+  expect(controller.fragment).toBe('the changes')
+  pending.resolve({ ...output('Review the changes for bugs.'), forks: [18], refined: true })
   await vi.advanceTimersByTimeAsync(0)
+  expect(controller.fragment).toBe('the changes')
   expect(controller.suffix).toBe('the changes for bugs.')
   expect(controller.generating).toBe(false)
   controller.dispose()
@@ -243,6 +246,21 @@ test('fragment stops at model-emitted fork boundaries before full sentence end a
   expect(controller.fragment).toBe(' and if they pass')
   controller.accepted('run the tests and if they pass')
   expect(controller.fragment).toBe(', commit and push.')
+  controller.dispose()
+})
+
+test('restoring a cached suggestion after a space edit keeps the model stop at the same word', async () => {
+  vi.useFakeTimers()
+  const controller = new AutocompleteController(async input => input.text === 'Run '
+    ? { text: 'Run both test suites.', forks: [8] }
+    : { text: '' }, vi.fn())
+  controller.update(state('Run '))
+  await vi.advanceTimersByTimeAsync(150)
+  controller.update(state('Run  '))
+  expect(controller.fragment).toBe('both')
+  controller.update(state('Other'))
+  controller.update(state('Run  '))
+  expect(controller.fragment).toBe('both')
   controller.dispose()
 })
 

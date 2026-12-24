@@ -87,6 +87,29 @@ export interface FocusTranscriptsWorkerArgs extends SourceOptions {
   readonly toolChars: number
 }
 
+export interface SerializedPromptEmbeddings {
+  readonly model: string
+  readonly userQueries: readonly string[]
+  readonly userVectors: readonly (readonly number[])[]
+  readonly situationQueries: readonly string[]
+  readonly situationVectors: readonly (readonly number[])[]
+}
+
+export interface PromptExamplesWorkerArgs extends SourceOptions {
+  readonly prefix: string
+  readonly directory?: string | undefined
+  readonly situation?: string | undefined
+  readonly sync?: boolean
+  readonly phase?: 'embed' | 'candidates'
+  readonly shard?: { readonly index: number; readonly count: number }
+  readonly lanes?: readonly ('user' | 'assistant' | 'lexical')[]
+  readonly embeddings?: SerializedPromptEmbeddings
+  readonly reuseSituation?: {
+    readonly queries: readonly string[]
+    readonly vectors: readonly (readonly number[])[]
+  }
+}
+
 export type HistoryWorkerRequest =
   | {
       readonly kind: 'scan-sessions'
@@ -115,12 +138,7 @@ export type HistoryWorkerRequest =
     }
   | {
       readonly kind: 'prompt-examples'
-      readonly args: SourceOptions & {
-        readonly prefix: string
-        readonly directory?: string | undefined
-        readonly situation?: string | undefined
-        readonly sync?: boolean
-      }
+      readonly args: PromptExamplesWorkerArgs
       readonly context: { readonly sessionID: string }
     }
   | {

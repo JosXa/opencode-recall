@@ -1,6 +1,6 @@
 {
   "name": "@josxa/opencode-recall",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "description": "OpenCode plugin that adds semantic + lexical recall over your local session history, with cursor-paginated ChatML transcript reads.",
   "type": "module",
   "packageManager": "pnpm@11.9.0",
@@ -56,10 +56,11 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "vitest run && pnpm run test:render && pnpm run test:packed-worker",
-    "test:render": "bun test ./test/autocomplete-render.bun-test.ts",
+    "test:render": "bun test ./test/autocomplete-render.bun-test.ts ./test/autocomplete-mouse.bun-test.ts",
     "test:packed-worker": "pnpm run build && node --test test/packed-worker.node-test.mjs test/federated-worker.node-test.mjs test/autocomplete-tui.node-test.mjs",
     "eval:real-history": "tsx scripts/evaluate-real-history.ts",
     "eval:embeddings": "tsx scripts/evaluate-embedding-models.ts",
+    "eval:autocomplete": "tsx scripts/evaluate-autocomplete.ts",
     "benchmark:sync": "tsx scripts/benchmark-sync.ts",
     "benchmark:autocomplete": "tsx scripts/benchmark-autocomplete.ts",
     "typecheck": "tsc --noEmit",

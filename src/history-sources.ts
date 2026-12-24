@@ -11,7 +11,16 @@ import {
 import type { EmbeddingProvider } from './embedding.js'
 import { normalizeWindow } from './normalizer.js'
 import { digestSession, type PassageSelection, type SessionDigest } from './passages.js'
-import type { PromptExample } from './prompt-example.js'
+import {
+  anchoredDraftQuery,
+  compactAssistantContext,
+  distinctiveTerms,
+  exampleText,
+  type PromptExample,
+  type PromptExampleCandidate,
+  rankPromptExampleCandidates,
+  situationWindows,
+} from './prompt-example.js'
 import { estimateDigestTokens, type ScannedSession, sessionDigestText } from './scan.js'
 import { rankSearchRows } from './search.js'
 import { RecallSidecarIndex, type SyncOptions, type SyncResult } from './sidecar.js'
@@ -37,6 +46,24 @@ interface OpenSource {
 }
 
 const MAIN_SESSION_IDS_TTL_MS = 15_000
+
+export interface PromptQueryEmbeddings {
+  readonly model: string
+  readonly userQueries: readonly string[]
+  readonly userVectors: readonly Float32Array[]
+  readonly situationQueries: readonly string[]
+  readonly situationVectors: readonly Float32Array[]
+}
+
+export interface PromptExamplesContext {
+  readonly directory?: string | undefined
+  readonly situation?: string | undefined
+  readonly at?: number
+  readonly include?: (prompt: string) => boolean
+  readonly embeddings?: PromptQueryEmbeddings
+  readonly shard?: { readonly index: number; readonly count: number }
+  readonly lanes?: readonly ('user' | 'assistant' | 'lexical')[]
+}
 
 export interface SessionScanOptions {
   readonly maxSessions: number
@@ -122,66 +149,127 @@ export class HistorySources {
     }
   }
 
+  public async embedPromptQueries(
+    prefix: string,
+    situation: string | undefined,
+    provider: EmbeddingProvider,
+    reuseSituation?: {
+      readonly queries: readonly string[]
+      readonly vectors: readonly Float32Array[]
+    },
+  ): Promise<PromptQueryEmbeddings> {
+    const trimmedPrefix = prefix.trim()
+    const sitQueries = situationWindows(situation, trimmedPrefix)
+    const anchored = anchoredDraftQuery(trimmedPrefix, sitQueries)
+    const userQueries = [...(trimmedPrefix ? [trimmedPrefix] : []), ...(anchored ? [anchored] : [])]
+    const canReuseSituation =
+      reuseSituation !== undefined &&
+      reuseSituation.queries.length === sitQueries.length &&
+      reuseSituation.queries.every((query, index) => query === sitQueries[index])
+    const toEmbed = canReuseSituation ? userQueries : [...userQueries, ...sitQueries]
+    const vectors =
+      toEmbed.length === 0
+        ? []
+        : await provider.embed(toEmbed).catch((error: unknown) => {
+            throw new Error(LEXICAL_FALLBACK_NOTICE, { cause: error })
+          })
+    return {
+      model: provider.model,
+      userQueries,
+      userVectors: vectors.slice(0, userQueries.length),
+      situationQueries: sitQueries,
+      situationVectors: canReuseSituation
+        ? reuseSituation.vectors
+        : vectors.slice(userQueries.length),
+    }
+  }
+
+  public async promptExampleCandidates(
+    prefix: string,
+    sessionID: string,
+    provider: EmbeddingProvider,
+    context: PromptExamplesContext = {},
+  ): Promise<PromptExampleCandidate[]> {
+    const trimmedPrefix = prefix.trim()
+    const sitQueries =
+      context.embeddings?.situationQueries ?? situationWindows(context.situation, trimmedPrefix)
+    const available = trimmedPrefix || sitQueries.length > 0 ? this.#available() : []
+    if (available.length === 0) return []
+    const embeddings =
+      context.embeddings ??
+      (await this.embedPromptQueries(trimmedPrefix, context.situation, provider))
+    const baseOptions: SearchOptions = {
+      limit: 30,
+      excludeSubagents: true,
+      excludeSessionIds: [sessionID],
+      before: (context.at ?? Date.now()) - 30_000,
+      keywordBoost: false,
+      ...(context.shard === undefined ? {} : { shard: context.shard }),
+    }
+    const lanes = context.lanes ?? ['user', 'assistant', 'lexical']
+    const runUser = lanes.includes('user') && embeddings.userVectors.length > 0
+    const runAssistant = lanes.includes('assistant') && embeddings.situationVectors.length > 0
+    const runLexical =
+      trimmedPrefix.length > 0 &&
+      lanes.includes('lexical') &&
+      (context.lanes !== undefined || context.shard === undefined || context.shard.index === 0)
+    const candidates = new Map<string, CandidateRecord>()
+    for (const entry of available) {
+      this.#collectSourceCandidates(
+        entry,
+        trimmedPrefix,
+        embeddings,
+        baseOptions,
+        { runUser, runAssistant, runLexical, include: context.include },
+        candidates,
+      )
+    }
+    return finalizeCandidates(candidates, embeddings)
+  }
+
+  #collectSourceCandidates(
+    entry: OpenSource,
+    prefix: string,
+    embeddings: PromptQueryEmbeddings,
+    baseOptions: SearchOptions,
+    flags: {
+      readonly runUser: boolean
+      readonly runAssistant: boolean
+      readonly runLexical: boolean
+      readonly include?: ((prompt: string) => boolean) | undefined
+    },
+    candidates: Map<string, CandidateRecord>,
+  ): void {
+    const scoped = searchScope(entry, baseOptions, true)
+    if (scoped === undefined) return
+    const index = this.#index(entry)
+    if (flags.runUser) {
+      collectUserCandidates(entry, index, prefix, embeddings, scoped, flags.include, candidates)
+    }
+    if (flags.runLexical) {
+      collectLexicalCandidates(entry, index, prefix, scoped, flags.include, candidates)
+    }
+    if (flags.runAssistant) {
+      collectSituationCandidates(entry, index, embeddings, scoped, flags.include, candidates)
+    }
+  }
+
   public async promptExamples(
     prefix: string,
     sessionID: string,
     provider: EmbeddingProvider,
-    context: {
-      readonly directory?: string | undefined
-      readonly situation?: string | undefined
-    } = {},
+    context: PromptExamplesContext = {},
   ): Promise<PromptExample[]> {
     const trimmedPrefix = prefix.trim()
-    const situationTail = (context.situation ?? '').replaceAll(/\s+/gu, ' ').trim().slice(-256)
-    const hasSituation = situationTail.length >= 24
-    const available = trimmedPrefix || hasSituation ? this.#available() : []
-    if (available.length === 0) return []
-    const { prefixVector, situationVector } = await embedPromptInputs(
-      trimmedPrefix,
-      hasSituation ? situationTail : '',
-      provider,
-    )
-    const now = Date.now()
-    const baseOptions: SearchOptions = {
-      limit: 40,
-      excludeSubagents: true,
-      excludeSessionIds: [sessionID],
-      before: now - 30_000,
-      keywordBoost: false,
-    }
-    const score = makeExampleScorer(trimmedPrefix.toLowerCase(), context.directory, now)
-    const prefixScored = new Map<string, number>()
-    const situationScored = new Map<string, number>()
-    for (const entry of available) {
-      const scoped = searchScope(entry, baseOptions, true)
-      if (scoped === undefined) continue
-      const index = this.#index(entry)
-      if (trimmedPrefix) {
-        collectPrefixExamples(
-          entry,
-          index,
-          trimmedPrefix,
-          scoped,
-          provider.model,
-          prefixVector,
-          score,
-          prefixScored,
-        )
-      }
-      if (situationVector !== undefined) {
-        collectSituationExamples(
-          entry,
-          index,
-          situationTail,
-          scoped,
-          provider.model,
-          situationVector,
-          score,
-          situationScored,
-        )
-      }
-    }
-    return mergePromptExamples(prefixScored, situationScored)
+    const sitQueries =
+      context.embeddings?.situationQueries ?? situationWindows(context.situation, trimmedPrefix)
+    const candidates = await this.promptExampleCandidates(prefix, sessionID, provider, context)
+    return rankPromptExampleCandidates(candidates, {
+      ...(context.directory === undefined ? {} : { directory: context.directory }),
+      ...(context.at === undefined ? {} : { at: context.at }),
+      hasDraft: trimmedPrefix.length > 0,
+      hasSituation: sitQueries.length > 0,
+    })
   }
 
   public async search(
@@ -605,133 +693,232 @@ function combineSync(results: readonly SyncResult[]): SyncResult {
   }
 }
 
-type ExampleScorer = (
-  prompt: string,
-  base: number,
-  directory: string,
-  timeCreated: number,
-) => number
+interface CandidateRecord {
+  readonly index: RecallSidecarIndex
+  readonly sessionId: string
+  readonly userId: string
+  readonly directory: string
+  readonly time: number
+  readonly prompt: string
+  assistantId?: string
+  assistant?: string
+  uSem: number
+  aSem: number
+  uLex: number
+  aLex: number
+}
 
-function makeExampleScorer(
-  prefixLow: string,
-  targetDirectory: string | undefined,
-  now: number,
-): ExampleScorer {
-  return (prompt, base, directory, timeCreated) => {
-    const exactPrefix = prefixLow.length > 0 && prompt.toLowerCase().startsWith(prefixLow) ? 0.3 : 0
-    const sameDir = targetDirectory !== undefined && directory === targetDirectory ? 0.08 : 0
-    const ageDays = Math.max(0, (now - timeCreated) / 86_400_000)
-    return base + exactPrefix + sameDir + 0.06 * Math.exp(-ageDays / 30)
+const SITUATION_WINDOW_MS = 180 * 86_400_000
+
+function finalizeCandidates(
+  candidates: ReadonlyMap<string, CandidateRecord>,
+  embeddings: PromptQueryEmbeddings,
+): PromptExampleCandidate[] {
+  const result: PromptExampleCandidate[] = []
+  for (const [key, item] of candidates) {
+    const uSem =
+      item.uSem > 0 || embeddings.userVectors.length === 0
+        ? item.uSem
+        : item.index.maxEmbeddingSimilarity(embeddings.model, item.userId, embeddings.userVectors)
+    const aSem =
+      item.aSem > 0 || !item.assistantId || embeddings.situationVectors.length === 0
+        ? item.aSem
+        : item.index.maxEmbeddingSimilarity(
+            embeddings.model,
+            item.assistantId,
+            embeddings.situationVectors,
+          )
+    result.push({
+      key,
+      sessionId: item.sessionId,
+      directory: item.directory,
+      time: item.time,
+      prompt: item.prompt,
+      ...(item.assistant ? { assistant: item.assistant } : {}),
+      uSem,
+      aSem,
+      uLex: item.uLex,
+      aLex: item.aLex,
+    })
   }
+  return result
 }
 
-function recordExample(map: Map<string, number>, prompt: string, score: number): void {
-  const existing = map.get(prompt)
-  if (existing === undefined || score > existing) map.set(prompt, score)
-}
-
-async function embedPromptInputs(
-  prefix: string,
-  situationTail: string,
-  provider: EmbeddingProvider,
-): Promise<{
-  readonly prefixVector: Float32Array | undefined
-  readonly situationVector: Float32Array | undefined
-}> {
-  const texts = [...(prefix ? [prefix] : []), ...(situationTail ? [situationTail] : [])]
-  const vectors = await provider.embed(texts).catch((error: unknown) => {
-    throw new Error(LEXICAL_FALLBACK_NOTICE, { cause: error })
-  })
-  return {
-    prefixVector: prefix ? vectors[0] : undefined,
-    situationVector: situationTail ? vectors[prefix ? 1 : 0] : undefined,
-  }
-}
-
-const SITUATION_WINDOW_MS = 90 * 86_400_000
-
-function collectPrefixExamples(
-  entry: OpenSource,
-  index: RecallSidecarIndex,
-  prefix: string,
-  scoped: SearchOptions,
-  model: string,
-  vector: Float32Array | undefined,
-  score: ExampleScorer,
-  target: Map<string, number>,
+function recordCandidate(
+  map: Map<string, CandidateRecord>,
+  key: string,
+  entry: Omit<CandidateRecord, 'uSem' | 'aSem' | 'uLex' | 'aLex'>,
+  scores: {
+    readonly uSem?: number
+    readonly aSem?: number
+    readonly uLex?: number
+    readonly aLex?: number
+  },
 ): void {
-  const vecRows =
-    vector === undefined
-      ? []
-      : index.searchWithEmbedding(prefix, { ...scoped, role: 'user' }, model, vector).slice(0, 25)
-  const lexRows = index.lexicalUserPrefix(prefix, { ...scoped, limit: 15 })
-  for (const row of [...vecRows, ...lexRows]) {
-    if (
-      row.role !== 'user' ||
-      row.source === 'session-title' ||
-      automationDirectory.test(`${row.directory}/`)
-    )
-      continue
-    const prompt = entry.history.humanPrompt(row.messageId)
-    if (prompt)
-      recordExample(target, prompt, score(prompt, row.score ?? 0.5, row.directory, row.timeCreated))
+  const existing = map.get(key)
+  if (!existing) {
+    map.set(key, {
+      ...entry,
+      uSem: scores.uSem ?? 0,
+      aSem: scores.aSem ?? 0,
+      uLex: scores.uLex ?? 0,
+      aLex: scores.aLex ?? 0,
+    })
+    return
   }
+  if (existing.assistantId === undefined && entry.assistantId !== undefined) {
+    existing.assistantId = entry.assistantId
+  }
+  if (existing.assistant === undefined && entry.assistant !== undefined) {
+    existing.assistant = entry.assistant
+  }
+  existing.uSem = Math.max(existing.uSem, scores.uSem ?? 0)
+  existing.aSem = Math.max(existing.aSem, scores.aSem ?? 0)
+  existing.uLex = Math.max(existing.uLex, scores.uLex ?? 0)
+  existing.aLex = Math.max(existing.aLex, scores.aLex ?? 0)
 }
 
-function collectSituationExamples(
+function isSkippableCandidateRow(row: SearchRow): boolean {
+  return row.source === 'session-title' || automationDirectory.test(`${row.directory}/`)
+}
+
+function addUserCandidateRow(
   entry: OpenSource,
   index: RecallSidecarIndex,
-  situationTail: string,
+  row: SearchRow,
+  isLex: boolean,
+  prefixLow: string,
+  include: ((prompt: string) => boolean) | undefined,
+  target: Map<string, CandidateRecord>,
+): void {
+  if (row.role !== 'user' || isSkippableCandidateRow(row)) return
+  const raw = entry.history.humanPrompt(row.messageId)
+  if (!raw || (include && !include(raw))) return
+  const prompt = exampleText(raw)
+  if (!prompt) return
+  const key = `${entry.source.id}:${row.sessionId}:${row.messageId}`
+  const exactPrefix = prefixLow.length > 0 && prompt.toLowerCase().startsWith(prefixLow) ? 0.25 : 0
+  const scores = isLex ? { uLex: row.score ?? 0.5 } : { uSem: (row.score ?? 0) + exactPrefix }
+  const existing = target.get(key)
+  if (existing) {
+    recordCandidate(target, key, existing, scores)
+    return
+  }
+  const prev = entry.history.precedingAssistant(row.sessionId, row.messageId)
+  const assistant = prev ? compactAssistantContext(prev.text) : undefined
+  recordCandidate(
+    target,
+    key,
+    {
+      index,
+      sessionId: `${entry.source.id}:${row.sessionId}`,
+      userId: row.messageId,
+      directory: row.directory,
+      time: row.timeCreated,
+      prompt,
+      ...(prev ? { assistantId: prev.id } : {}),
+      ...(assistant ? { assistant } : {}),
+    },
+    scores,
+  )
+}
+
+function collectUserCandidates(
+  entry: OpenSource,
+  index: RecallSidecarIndex,
+  prefix: string,
+  embeddings: PromptQueryEmbeddings,
   scoped: SearchOptions,
-  model: string,
-  vector: Float32Array,
-  score: ExampleScorer,
-  target: Map<string, number>,
+  include: ((prompt: string) => boolean) | undefined,
+  target: Map<string, CandidateRecord>,
+): void {
+  const semHits = index
+    .searchWithEmbeddings(
+      embeddings.userQueries,
+      { ...scoped, limit: 30, role: 'user' },
+      embeddings.model,
+      embeddings.userVectors,
+    )
+    .flatMap((rows) => rows.slice(0, 25))
+  const prefixLow = prefix.toLowerCase()
+  for (const row of semHits)
+    addUserCandidateRow(entry, index, row, false, prefixLow, include, target)
+}
+
+function collectLexicalCandidates(
+  entry: OpenSource,
+  index: RecallSidecarIndex,
+  prefix: string,
+  scoped: SearchOptions,
+  include: ((prompt: string) => boolean) | undefined,
+  target: Map<string, CandidateRecord>,
+): void {
+  const lexHits = [
+    ...index.lexicalUserPrefix(prefix, { ...scoped, limit: 15 }),
+    ...index.lexicalRoleParts(distinctiveTerms(prefix, 5), 'user', { ...scoped, limit: 15 }),
+  ]
+  const prefixLow = prefix.toLowerCase()
+  for (const row of lexHits)
+    addUserCandidateRow(entry, index, row, true, prefixLow, include, target)
+}
+
+function addSituationCandidateRow(
+  entry: OpenSource,
+  index: RecallSidecarIndex,
+  row: SearchRow,
+  seenAssistant: Set<string>,
+  include: ((prompt: string) => boolean) | undefined,
+  target: Map<string, CandidateRecord>,
+): boolean {
+  if ((row.score ?? 0) < 0.42 || isSkippableCandidateRow(row)) return false
+  const messageKey = `${row.sessionId}:${row.messageId}`
+  if (seenAssistant.has(messageKey)) return false
+  seenAssistant.add(messageKey)
+  const pair = entry.history.followingTurnPair(row.sessionId, row.messageId)
+  if (!pair || (include && !include(pair.prompt))) return false
+  const prompt = exampleText(pair.prompt)
+  if (!prompt) return false
+  const assistant = compactAssistantContext(pair.assistantText)
+  const key = `${entry.source.id}:${row.sessionId}:${pair.userId}`
+  recordCandidate(
+    target,
+    key,
+    {
+      index,
+      sessionId: `${entry.source.id}:${row.sessionId}`,
+      userId: pair.userId,
+      directory: row.directory,
+      time: row.timeCreated,
+      prompt,
+      ...(pair.assistantId ? { assistantId: pair.assistantId } : {}),
+      ...(assistant ? { assistant } : {}),
+    },
+    { aSem: (row.score ?? 0) * (pair.isFinal ? 1 : 0.85) },
+  )
+  return true
+}
+
+function collectSituationCandidates(
+  entry: OpenSource,
+  index: RecallSidecarIndex,
+  embeddings: PromptQueryEmbeddings,
+  scoped: SearchOptions,
+  include: ((prompt: string) => boolean) | undefined,
+  target: Map<string, CandidateRecord>,
 ): void {
   const after = (scoped.before ?? Date.now()) - SITUATION_WINDOW_MS
   if ((index.newestActivity(undefined) ?? 0) < after) return
-  const rows = index
-    .searchWithEmbedding(
-      situationTail,
-      { ...scoped, after, limit: 20, role: 'assistant' },
-      model,
-      vector,
-    )
-    .slice(0, 15)
+  const lists = index.searchWithEmbeddings(
+    embeddings.situationQueries,
+    { ...scoped, after, limit: 30, role: 'assistant' },
+    embeddings.model,
+    embeddings.situationVectors,
+  )
+  const seenAssistant = new Set<string>()
   let collected = 0
-  for (const row of rows) {
-    if (
-      (row.score ?? 0) < 0.45 ||
-      row.source === 'session-title' ||
-      automationDirectory.test(`${row.directory}/`)
-    )
-      continue
-    const prompt = entry.history.followingHumanPrompt(row.sessionId, row.messageId)
-    if (!prompt) continue
-    recordExample(target, prompt, score(prompt, row.score ?? 0, row.directory, row.timeCreated))
+  for (const row of lists.flatMap((rows) => rows.slice(0, 20))) {
+    if (!addSituationCandidateRow(entry, index, row, seenAssistant, include, target)) continue
     collected += 1
-    if (collected >= 8) break
+    if (collected >= 24) return
   }
-}
-
-function mergePromptExamples(
-  prefixScored: ReadonlyMap<string, number>,
-  situationScored: ReadonlyMap<string, number>,
-): PromptExample[] {
-  const topPrefix = [...prefixScored.entries()].sort((left, right) => right[1] - left[1])
-  const topSituation = [...situationScored.entries()].sort((left, right) => right[1] - left[1])
-  const ordered = [
-    ...topPrefix.slice(0, 7).map(([prompt]) => prompt),
-    ...topSituation.map(([prompt]) => prompt),
-    ...topPrefix.slice(7).map(([prompt]) => prompt),
-  ]
-  const seen = new Set<string>()
-  const examples: PromptExample[] = []
-  for (const prompt of ordered) {
-    if (examples.length >= 10) break
-    if (seen.has(prompt)) continue
-    seen.add(prompt)
-    examples.push({ prompt: prompt.slice(0, 400) })
-  }
-  return examples
 }

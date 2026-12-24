@@ -21,13 +21,23 @@ export function autocompleteErrorMessage(error: unknown): string {
   return String(error)
 }
 
+export const situationLimit = 6000
+
+export function situationText(text: string): string {
+  if (text.length <= situationLimit) return text
+  const head = `${text.slice(0, 2000)}\n…\n`
+  return head + text.slice(head.length - situationLimit)
+}
+
 export interface SuggestInput {
   readonly sessionID: string
+  readonly visibleOnly?: boolean
   readonly situation: string
   readonly previousUser?: string
   readonly recentUsers?: readonly string[]
   readonly directory?: string
   readonly text: string
+  readonly afterCursor?: string
   readonly mode: 'typing' | 'next'
   readonly streamID?: string
 }
@@ -64,11 +74,13 @@ const input = {
   additionalProperties: false,
   properties: {
     sessionID: { type: 'string' },
-    situation: { type: 'string', maxLength: 2000 },
+    visibleOnly: { type: 'boolean' },
+    situation: { type: 'string', maxLength: situationLimit },
     previousUser: { type: 'string', maxLength: 1000 },
     recentUsers: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 500 } },
     directory: { type: 'string', maxLength: 500 },
     text: { type: 'string', maxLength: 4000 },
+    afterCursor: { type: 'string', maxLength: 4000 },
     mode: { type: 'string', enum: ['typing', 'next'] },
     streamID: { type: 'string' },
   },
@@ -150,7 +162,7 @@ export const Autocomplete = Rpc.define({
           sessionID: { type: 'string' },
           text: { type: 'string', maxLength: 4000 },
           directory: { type: 'string', maxLength: 500 },
-          situation: { type: 'string', maxLength: 2000 },
+          situation: { type: 'string', maxLength: situationLimit },
         },
         required: ['sessionID', 'text'],
       },

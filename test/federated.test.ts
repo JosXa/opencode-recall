@@ -5,6 +5,8 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { canonicalPath, defaultIndexPath, loadConfig } from '../src/config.js'
 import { decodeCursor } from '../src/cursor.js'
 import { HistoryDatabase } from '../src/db.js'
+import { readFocusTranscripts } from '../src/focus-transcript.js'
+import { HistorySources } from '../src/history-sources.js'
 import { DirectOpenCodeRecall } from '../src/sdk-direct.js'
 import { OpenCodeRecall } from '../src/sdk.js'
 import { resolveSources } from '../src/sources.js'
@@ -54,6 +56,37 @@ function fixture() {
 }
 
 describe('federated history', () => {
+  test('automation hits stay readable through digest, focus and navigation', async () => {
+    const f = fixture()
+    const messageId = 'msg_aut_example_1'
+    f.native.query('update session_message set id = ? where seq = 2').run(messageId)
+    const history = new HistorySources({ sources: f.sources })
+    try {
+      history.syncLexical()
+      const digest = history.sessionDigest('v2::ses_shared', {
+        queries: ['response'], hitPartIds: [], limit: 1, chars: 100,
+      }, 1000)!
+      const cursor = digest.anchorCursor!
+      expect(decodeCursor(cursor)).toEqual({ version: 1, sourceId: 'v2', messageId })
+      expect(digest.passages[0]?.cursor).toBe(cursor)
+      const [legacy, focused] = readFocusTranscripts(history, ['v1::msg_shared', cursor], {
+        textChars: 100, toolChars: 100,
+      })
+      expect(legacy?.sid).toBe('v1::ses_shared')
+      expect(focused?.sid).toBe('v2::ses_shared')
+      expect(focused?.messages[1]?.cursor).toBe(cursor)
+      expect(focused?.messages[1]?.text).toContain(cursor)
+      const read = await executeWorkerRequest({
+        kind: 'read', args: { sources: f.sources, cursor, mode: 'around', n: 1 },
+      })
+      expect(read).toContain(`id="${cursor}"`)
+      expect(read).toContain('cobalt native response')
+      expect(history.read(cursor, { mode: 'around', limit: 1 }).previousCursor).toBe(cursor)
+      expect(() => decodeCursor(`v2::${messageId}`)).toThrow('Invalid history cursor')
+      expect(() => decodeCursor(`v1::${cursor}`)).toThrow('Invalid nested history source cursor')
+    } finally { history.close(); f.cleanup() }
+  })
+
   test('excludes children before candidate limits across both schemas and SDK workers', async () => {
     const f = fixture()
     for (const [db, table] of [[f.legacy, 'session'], [f.native, 'session_v2']] as const) {

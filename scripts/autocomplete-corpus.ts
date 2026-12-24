@@ -12,6 +12,7 @@ export interface PromptPair {
   readonly time: number
   readonly situation: string
   readonly prompt: string
+  readonly users?: readonly string[]
 }
 
 const whitespace = /\s+/gu
@@ -48,14 +49,28 @@ interface MessageRow { id: string; time: number; data: string; type: string }
 interface PartRow { message: string; data: string }
 
 export function readPairs(path: string, source: string, native: boolean, limit = 500): PromptPair[] {
+  return readTurns(path, source, native, limit).map(({ users: _users, ...pair }) => ({
+    ...pair, situation: compact(pair.situation).slice(-600), prompt: compact(pair.prompt),
+  }))
+}
+
+export function readTurns(path: string, source: string, native: boolean, limit = 500): PromptPair[] {
   const db = new Database(path, { readonly: true })
   try {
+    const external = native && db.query("select 1 from sqlite_master where name = 'session_part'").get()
+    const externalText = external ? db.query<{ text: string }, [string]>(`
+      select json_extract(data, '$.text') as text from session_part
+      where message_id = ? and type = 'text' order by ordinal
+    `) : undefined
+    const columns = new Set(native ? db.query<{ name: string }>('pragma table_info(session_v2)').all().map(c => c.name) : [])
     const sessions = db.query<SessionRow, [number]>(`
       select id, directory from ${native ? 'session_v2' : 'session'}
       where parent_id is null
+        ${columns.has('fork_session_id') ? 'and fork_session_id is null' : ''}
+        ${columns.has('revert') ? 'and revert is null' : ''}
         and directory not like '%/shepherd/topic-agent%'
         and directory not like '%/oca/jobs/%'
-      order by time_updated desc limit ?
+      order by time_updated desc, id limit ?
     `).all(limit)
     return sessions.flatMap((session) => {
       const messages = db.query<MessageRow, [string]>(native ? `
@@ -76,21 +91,26 @@ export function readPairs(path: string, source: string, native: boolean, limit =
         list.push(parsed.text ?? '')
         texts.set(part.message, list)
       }
-      const state = { situation: '', pairs: [] as PromptPair[] }
+      const state = { situation: '', pairs: [] as PromptPair[], users: [] as string[] }
       for (const message of messages) {
         if (message.type === 'assistant') {
-          const text = native ? assistantText(message.data) : (texts.get(message.id) ?? []).join('\n')
-          if (text.trim()) state.situation = compact(text).slice(-600)
+          const text = native
+            ? assistantText(message.data) || externalText?.all(message.id).map(p => p.text).join('\n') || ''
+            : (texts.get(message.id) ?? []).join('\n')
+          if (text.trim()) state.situation = text
           continue
         }
-        if (message.type !== 'user' || !state.situation) continue
-        const parsed = JSON.parse(message.data) as { agents?: unknown }
+        if (message.type !== 'user') continue
+        const situation = state.situation
+        state.situation = ''
+        const parsed = JSON.parse(message.data) as { agents?: unknown; metadata?: Record<string, unknown> }
         // This is a proxy for TUI submission, not a host guarantee of authorship.
-        if (native && !Array.isArray(parsed.agents)) continue
+        if (native && (!Array.isArray(parsed.agents) || (parsed.metadata && 'automation' in parsed.metadata))) continue
         const text = native ? originalPrompt(message.data) : (texts.get(message.id) ?? []).join('\n')
-        if (!isHumanPrompt(text.trim())) continue
-        state.pairs.push({ id: message.id, source, session: session.id, directory: session.directory,
-          time: message.time, situation: state.situation, prompt: compact(text) })
+        if (!isHumanPrompt(text.trim()) || /^(?:↳ Loaded [\w-]+\s*)+$/u.test(text)) continue
+        if (situation) state.pairs.push({ id: message.id, source, session: session.id, directory: session.directory,
+          time: message.time, situation, prompt: text, users: state.users.slice(-3) })
+        state.users.push(text.slice(-1000))
       }
       return state.pairs
     })

@@ -7,7 +7,15 @@ import { autocompleteErrorMessage, type SuggestInput } from '../src/autocomplete
 import { normalizeSuggestion, normalizeSuggestions, suggestionPrompt } from '../src/autocomplete.js'
 import { HistoryDatabase } from '../src/db.js'
 import { HistorySources } from '../src/history-sources.js'
-import { submittedText } from '../src/prompt-example.js'
+import {
+  anchoredDraftQuery,
+  compactAssistantContext,
+  exampleText,
+  mergePromptExamples,
+  rankPromptExampleCandidates,
+  situationWindows,
+  submittedText,
+} from '../src/prompt-example.js'
 import { Database } from '../src/sqlite.js'
 
 const snapshot = (text = 'run ', extra: Partial<PromptSnapshot> = {}): PromptSnapshot => ({
@@ -82,6 +90,61 @@ test('a complete generated continuation becomes cached sentences without rewriti
     .toEqual({ text: 'review the diff.', continuations: [' Run the tests.'] })
   for (const raw of ['{"continuation":""}', '{"continuation":"NONE"}', '{"continuation":"a\\nb"}'])
     expect(normalizeSuggestions(raw, snapshot())).toEqual({ text: '' })
+})
+
+test('inserting a phrase leaves existing text and whitespace on both sides intact', () => {
+  for (const [afterCursor, continuation, expected] of [
+    [' before lunch', ' the tests before lunch', 'run the tests before lunch'],
+    ['before lunch', 'the tests ', 'run the tests before lunch'],
+    ['before lunch', 'the tests', 'run the tests before lunch'],
+    ['\n\nAlso lint.', 'the tests', 'run the tests\n\nAlso lint.'],
+    ['\n \t\n', 'the tests', 'run the tests\n \t\n'],
+  ] as const) {
+    const result = normalizeSuggestions(JSON.stringify({ continuation }), snapshot('run ', { afterCursor }))
+    expect(result.text + afterCursor).toBe(expected)
+  }
+  const state = snapshot('run ', { afterCursor: 'the tests.' })
+  expect(normalizeSuggestions('{"continuation":"the tests."}', state)).toEqual({ text: '' })
+  expect(normalizeSuggestions('{"continuation":"first\\nsecond"}', state)).toEqual({ text: '' })
+})
+
+test('navigating inside text leaves Right free until typing resumes', async () => {
+  vi.useFakeTimers()
+  const request = vi.fn(async () => ({ text: 'run the tests' }))
+  const controller = new AutocompleteController(request, () => {})
+  controller.update(snapshot('run before lunch'))
+  const moved = snapshot('run ', { afterCursor: 'before lunch' })
+  controller.update(moved)
+  controller.update(moved)
+  await vi.advanceTimersByTimeAsync(300)
+  expect(request).not.toHaveBeenCalled()
+  controller.update({ ...moved, text: 'run the ' })
+  await vi.advanceTimersByTimeAsync(150)
+  expect(controller.fragment).toBe('tests')
+  controller.dispose()
+})
+
+test('changing only the right side cancels stale suggestions and isolates cached insertions', async () => {
+  vi.useFakeTimers()
+  const first = snapshot('run ', { afterCursor: ' before merging' })
+  const second = snapshot('run ', { afterCursor: ' before publishing' })
+  const request = vi.fn(async (input: SuggestInput) => ({
+    text: input.text + (input.afterCursor === first.afterCursor ? 'the tests' : 'the build'),
+  }))
+  const controller = new AutocompleteController(request, () => {}, 150, undefined, { stream: true })
+  controller.update(first)
+  await vi.advanceTimersByTimeAsync(150)
+  expect(controller.preview).toBe('the tests')
+  controller.update(second)
+  expect(controller.preview).toBe('')
+  await vi.advanceTimersByTimeAsync(150)
+  expect(controller.preview).toBe('the build')
+  controller.update(first)
+  expect(controller.preview).toBe('the tests')
+  controller.accepted('run the')
+  expect(controller.preview).toBe(' tests')
+  expect(request).toHaveBeenCalledTimes(2)
+  controller.dispose()
 })
 
 test('malformed model output is reported instead of being cached as an empty continuation', async () => {
@@ -214,7 +277,7 @@ test('acceptance reveals cached chunks immediately while one bounded refill runs
   controller.dispose()
 })
 
-test('a short next action prepares follow-up text before acceptance and keeps the first action visible', async () => {
+test('an idle suggestion stays a single action until the user accepts it', async () => {
   vi.useFakeTimers()
   const refill = Promise.withResolvers<{ text: string; continuations: string[] }>()
   const request = vi.fn(async (input: SuggestInput) => {
@@ -225,12 +288,13 @@ test('a short next action prepares follow-up text before acceptance and keeps th
   const controller = new AutocompleteController(request, () => {})
   controller.update(snapshot('', { mode: 'next' }))
   await vi.advanceTimersByTimeAsync(0)
+  expect(controller.preview).toBe('Review the changes.')
+  expect(request).toHaveBeenCalledTimes(1)
+  controller.accepted('Review the changes.')
   expect(request).toHaveBeenCalledTimes(2)
   expect(request.mock.calls[1]?.[0]).toEqual(expect.objectContaining({ mode: 'typing', text: 'Review the changes.' }))
   refill.resolve({ text: 'Review the changes. Check cancellation.', continuations: [' Explain any issues.'] })
   await vi.advanceTimersByTimeAsync(0)
-  expect(controller.suffix).toBe('Review the changes.')
-  controller.accepted('Review the changes.')
   expect(controller.suffix).toBe(' Check cancellation.')
   controller.accepted('Review the changes. Check cancellation.')
   expect(controller.suffix).toBe(' Explain any issues.')
@@ -766,7 +830,7 @@ test('turn-end suggestions cancel as soon as typing starts and no-suggestion is 
   controller.update(snapshot('r', { eligible: false }))
   controller.update(snapshot('r'))
   await vi.advanceTimersByTimeAsync(150)
-  expect(request).toHaveBeenCalledTimes(3)
+  expect(request.mock.calls.map(([input]) => input.text)).toEqual(['', 'r'])
   controller.dispose()
 })
 
@@ -823,6 +887,29 @@ test('typing includes the original preceding question and does not reuse another
   controller.dispose()
 })
 
+test('history keeps the human follow-up and discards quoted replies, pasted material and empty reactions', () => {
+  expect(exampleText('↳ Loaded review\n> The tests passed.\n\n[Image 1] commit and push')).toBe('commit and push')
+  expect(exampleText('try another approach ↳ Loaded opencode-db')).toBe('try another approach')
+  for (const prompt of ['[Image 1]', '> let us deploy', 'ok!', 'continue', 'sounds good', 'https://example.org/1', '```sh\nrun it\n```', 'a '.repeat(220)]) {
+    expect(exampleText(prompt)).toBeUndefined()
+  }
+})
+
+test('merged examples include distinct follow-ups to a similar reply up to the limit', () => {
+  const drafts = ['run tests', 'run lint', 'run both', 'run build', 'run all'].map((prompt) => ({
+    prompt,
+  }))
+  const replies = [{ prompt: 'run tests' }, { prompt: 'open a PR' }, { prompt: 'ship it' }]
+  expect(mergePromptExamples(drafts, replies)).toEqual([
+    drafts[0],
+    drafts[1],
+    replies[1],
+    replies[2],
+    drafts[2],
+  ])
+  expect(mergePromptExamples(drafts, [])).toEqual(drafts)
+})
+
 test('native history finds original human prompts through synthetic turns and federates safely', async () => {
   const root = mkdtempSync(join(tmpdir(), 'recall-autocomplete-'))
   const path = join(root, 'history.db')
@@ -832,6 +919,7 @@ test('native history finds original human prompts through synthetic turns and fe
     create table session_message(id text primary key, session_id text, type text, seq integer, time_created integer, time_updated integer, data text);
     create index session_message_seq on session_message(session_id, seq);
     insert into session_v2 values ('ses_past', NULL, 'Past', '/project', 1),
+      ('ses_later', NULL, 'Later', '/project', 80000),
       ('ses_auto', NULL, 'Automation', '/automation', 1), ('ses_current', NULL, 'Current', '/project', 1),
       ('ses_child', 'ses_past', 'Child', '/project', 1),
       ('ses_job', NULL, 'Scheduled job', '/projects/shepherd/topic-agent', 1);
@@ -839,6 +927,10 @@ test('native history finds original human prompts through synthetic turns and fe
       ('msg_reply', 'ses_past', 'assistant', 1, 1, 1, '{"content":[{"type":"text","text":"Tests pass"}]}'),
       ('msg_idle', 'ses_past', 'idle', 2, 1, 1, '{}'),
       ('msg_user', 'ses_past', 'user', 3, 2, 2, '{"agents":[],"text":"Expanded review","metadata":{"opencode-snippets:submitted":{"text":"#review then commit"}}}'),
+      ('msg_noise', 'ses_past', 'user', 4, 3, 3, '{"agents":[],"text":"[Image 1]"}'),
+      ('msg_bot', 'ses_past', 'user', 5, 4, 4, '{"agents":[],"text":"#review then deploy","metadata":{"automation":{}}}'),
+      ('msg_later_reply', 'ses_later', 'assistant', 1, 79000, 79000, '{"content":[{"type":"text","text":"Tests pass"}]}'),
+      ('msg_later', 'ses_later', 'user', 2, 80000, 80000, '{"agents":[],"text":"#review another change"}'),
       ('msg_auto_reply', 'ses_auto', 'assistant', 1, 1, 1, '{"content":[{"type":"text","text":"Tests pass"}]}'),
       ('msg_auto_user', 'ses_auto', 'user', 2, 2, 2, '{"text":"automated message"}'),
       ('msg_current_reply', 'ses_current', 'assistant', 1, 1, 1, '{"content":[{"type":"text","text":"Tests pass"}]}'),
@@ -854,6 +946,7 @@ test('native history finds original human prompts through synthetic turns and fe
   try {
     expect(db.humanPrompt('msg_user')).toBe('#review then commit')
     expect(db.humanPrompt('msg_auto_user')).toBeUndefined()
+    expect(db.humanPrompt('msg_bot')).toBeUndefined()
     expect(db.humanPrompt('msg_reply')).toBeUndefined()
     await history.sync(provider)
     const ordinary = await history.search('Tests pass', { limit: 40, excludeSubagents: true }, { semantic: true, lexical: false, sync: false }, provider)
@@ -861,9 +954,28 @@ test('native history finds original human prompts through synthetic turns and fe
     await expect(history.promptExamples('#review', 'fixture::ses_current', {
       model: provider.model, embed: async () => { throw new Error('Ollama unavailable') },
     })).rejects.toThrow(/lexical/i)
-    expect(await history.promptExamples('#review', 'fixture::ses_current', provider)).toEqual([
-      { prompt: '#review then commit' },
+    expect(await history.promptExamples('#review', 'fixture::ses_current', provider, { at: 70_000 })).toEqual([
+      { prompt: '#review then commit', assistant: 'Tests pass' },
     ])
+    expect(await history.promptExamples('#review', 'fixture::ses_current', provider)).toContainEqual({
+      prompt: '#review another change',
+      assistant: 'Tests pass',
+    })
+    const embeddings = await history.embedPromptQueries('#review', 'Tests pass', provider)
+    const sharded = (
+      await Promise.all(
+        [0, 1].map((index) =>
+          history.promptExampleCandidates('#review', 'fixture::ses_current', provider, {
+            at: 70_000,
+            shard: { index, count: 2 },
+            embeddings,
+          }),
+        ),
+      )
+    ).flat()
+    expect(
+      rankPromptExampleCandidates(sharded, { at: 70_000, hasDraft: true, hasSituation: true }),
+    ).toEqual([{ prompt: '#review then commit', assistant: 'Tests pass' }])
   } finally { history.close(); db.close(); source.close(); rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -886,4 +998,54 @@ test('legacy history excludes synthetic parts and automation prompts', () => {
     source.exec(`update part set data = '{"type":"text","text":"Reply exactly OK"}' where id = 'part_user'`)
     expect(history.humanPrompt('msg_user')).toBeUndefined()
   } finally { history.close(); source.close(); rmSync(root, { recursive: true, force: true }) }
+})
+
+test('situation windows, anchored queries, and assistant context compaction prepare retrieval inputs', () => {
+  const longReply = [
+    'Opening summary about deploying the worker pool.',
+    'x '.repeat(140),
+    'The fallback migration flag controls rollback safety during cutover.',
+    'y '.repeat(140),
+    'Ready to commit and push when you confirm.',
+  ].join(' ')
+  const windows = situationWindows(longReply, 'skip the rollback flag')
+  expect(windows).toHaveLength(3)
+  expect(windows[0]).toContain('Opening summary')
+  expect(windows[1]).toContain('Ready to commit')
+  expect(windows[2]).toContain('rollback safety')
+  expect(anchoredDraftQuery('if you decide to open one, ', ['Should I open an upstream pull request?'])).toContain('upstream pull request')
+  expect(compactAssistantContext('See https://example.com\n```ts\nconst x = 1\n```\n**Done** with `deploy`')).toBe('See Done with deploy')
+})
+
+test('followingTurnPair skips mid-turn narration with multiple later assistant messages', () => {
+  const root = mkdtempSync(join(tmpdir(), 'recall-turn-pair-'))
+  const path = join(root, 'history.db')
+  const source = new Database(path)
+  source.exec(`
+    create table session_v2(id text primary key, parent_id text, title text, directory text, time_updated integer);
+    create table session_message(id text primary key, session_id text, type text, seq integer, time_created integer, time_updated integer, data text);
+    create index session_message_seq on session_message(session_id, seq);
+    insert into session_v2 values ('ses_a', NULL, 'A', '/p', 1);
+    insert into session_message values
+      ('a1', 'ses_a', 'assistant', 1, 1, 1, '{"content":[{"type":"text","text":"Reading file one"}]}'),
+      ('a2', 'ses_a', 'assistant', 2, 2, 2, '{"content":[{"type":"text","text":"Reading file two"}]}'),
+      ('a3', 'ses_a', 'assistant', 3, 3, 3, '{"content":[{"type":"text","text":"All edits finished."}]}'),
+      ('u1', 'ses_a', 'user', 4, 4, 4, '{"agents":[],"text":"commit and push"}');
+  `)
+  const db = new HistoryDatabase(path)
+  try {
+    expect(db.followingTurnPair('ses_a', 'a1')).toBeUndefined()
+    expect(db.followingTurnPair('ses_a', 'a3')).toEqual({
+      userId: 'u1',
+      prompt: 'commit and push',
+      assistantId: 'a3',
+      assistantText: 'All edits finished.',
+      isFinal: true,
+    })
+    expect(db.precedingAssistant('ses_a', 'u1')).toEqual({ id: 'a3', text: 'All edits finished.' })
+  } finally {
+    db.close()
+    source.close()
+    rmSync(root, { recursive: true, force: true })
+  }
 })

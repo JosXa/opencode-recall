@@ -518,8 +518,9 @@ export class RecallSidecarIndex {
         ...filter.params,
         Math.max(options.limit, SEMANTIC_CANDIDATE_LIMIT) * embeddings.length,
       )
+    const useBoost = options.keywordBoost !== false
     return queries.map((query, index) => {
-      const terms = tokenizeQuery(query)
+      const terms = useBoost ? tokenizeQuery(query) : []
       return candidates
         .map((candidate) => ({
           sessionId: candidate.sessionId,
@@ -540,6 +541,42 @@ export class RecallSidecarIndex {
         .sort((a, b) => b.score - a.score || b.timeCreated - a.timeCreated)
         .slice(0, Math.max(options.limit, SEMANTIC_CANDIDATE_LIMIT))
     })
+  }
+
+  public lexicalRoleParts(
+    terms: readonly string[],
+    role: 'user' | 'assistant',
+    options: SearchOptions,
+  ): SearchRow[] {
+    return this.#lexical.searchRoleParts(terms, role, options)
+  }
+
+  public maxEmbeddingSimilarity(
+    model: string,
+    messageId: string,
+    vectors: readonly Float32Array[],
+  ): number {
+    const first = vectors[0]
+    if (!(first && messageId)) return 0
+    const rows = this.#db
+      .query<{ readonly embedding: Uint8Array }, [string, number, string]>(
+        'select embedding from chunk where model = ? and dims = ? and message_id = ?',
+      )
+      .all(model, first.length, messageId)
+    let best = 0
+    for (const row of rows) {
+      const emb = new Float32Array(
+        row.embedding.buffer,
+        row.embedding.byteOffset,
+        row.embedding.byteLength / 4,
+      )
+      for (const query of vectors) {
+        let dot = 0
+        for (let i = 0; i < query.length; i += 1) dot += (emb[i] ?? 0) * (query[i] ?? 0)
+        if (dot > best) best = dot
+      }
+    }
+    return best
   }
 
   public hasIndexedChunks(): boolean {
@@ -1043,6 +1080,10 @@ function chunkFilter(
   if (options.role !== undefined) {
     clauses.push('role = ?')
     params.push(options.role)
+  }
+  if (options.shard !== undefined && options.shard.count > 1) {
+    clauses.push('rowid % ? = ?')
+    params.push(options.shard.count, options.shard.index)
   }
   return { sql: clauses.join(' and '), params }
 }

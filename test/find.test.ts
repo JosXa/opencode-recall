@@ -41,7 +41,7 @@ const hit = (sid: string, partId: string, sourceId = 'v2'): FindHit => ({
 
 const part = (partId: string, role: string, text: string, minute: number): SessionPart => ({
   partId,
-  messageId: `msg_${partId}`,
+  messageId: partId.replace('prt_', 'msg_'),
   role,
   timeCreated: Date.parse('2026-11-01T10:00:00.000Z') + minute * 60_000,
   text,
@@ -188,7 +188,7 @@ describe('history_find pipeline', () => {
     )
     expect(output).toContain('## v2::ses_auto match=0.94 (c1=0.94)')
     expect(output).toContain(
-      '  - hit v2::msg_prt_a1 assistant 2026-11-01T10:05: Implemented ghost text',
+      '  - hit v2::msg_a1 assistant 2026-11-01T10:05: Implemented ghost text',
     )
     expect(output).toContain('held back: 0 matching sessions')
     expect(output).toContain('1 sessions below threshold')
@@ -225,7 +225,7 @@ describe('history_find pipeline', () => {
     )
     expect(output).toContain('## v2::ses_other match=0.10 (c1=0.10 c2=0.95) partial 1/2')
     expect(output).toContain('## v2::ses_auto match=0.10 (c1=0.92 c2=0.10) partial 1/2')
-    expect(output).toContain('  - hit v2::msg_prt_a1')
+    expect(output).toContain('  - hit v2::msg_a1')
     expect(output).not.toContain('Nearest sessions')
     expect(deps.scans).toHaveLength(0)
   })
@@ -461,10 +461,10 @@ describe('history_find pipeline', () => {
       judge: { ...deps.judge, focus: JUDGE.focus },
     })
 
-    expect(requested).toEqual([['v2::msg_prt_a1']])
+    expect(requested).toEqual([['v2::msg_a1']])
     expect(output).toContain('  ▸ #0-#1 p=0.95 v2::msg_1')
     expect(output).toContain('Tab is reserved for agent switching')
-    expect(output).toContain('  - hit v2::msg_prt_a1')
+    expect(output).toContain('  - hit v2::msg_a1')
   })
 
   test('focuses the nearest sessions when none matches so buried evidence still surfaces', async () => {
@@ -500,7 +500,7 @@ describe('history_find pipeline', () => {
       judge: { ...deps.judge, focus: JUDGE.focus },
     })
 
-    expect(requested).toEqual([['v2::msg_prt_a1']])
+    expect(requested).toEqual([['v2::msg_a1']])
     expect(output).toContain('No session matched every criterion. Nearest sessions:')
     expect(output).toContain('  ▸ #0-#0 p=0.92 v2::msg_9')
   })
@@ -807,11 +807,11 @@ describe('session passages', () => {
       messages: 3,
       firstPrompt: 'add autocomplete',
       lastAnswer: 'final summary conclusion',
-      anchorCursor: 'v2::msg_prt_b',
+      anchorCursor: 'v2::msg_b',
     })
     expect(digest.passages.map((passage) => passage.cursor)).toEqual([
-      'v2::msg_prt_a',
-      'v2::msg_prt_b',
+      'v2::msg_a',
+      'v2::msg_b',
     ])
   })
 })

@@ -37,7 +37,11 @@ const unavailable = async (
 ): Promise<{ text: string; error?: string }> => {
   throw { type: 'rpc.unavailable', message: 'No handler' }
 }
-async function harness(providerPackage = '@opencode/ai/providers/openai', options: Record<string, unknown> = {}) {
+async function harness(
+  providerPackage = '@opencode/ai/providers/openai',
+  options: Record<string, unknown> = {},
+  exampleShards?: number,
+) {
   vi.mocked(executeNodeWorker).mockResolvedValue(JSON.stringify(examples))
   let handlers:
     | {
@@ -64,6 +68,7 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
   const formattingDispose = vi.fn(async () => {})
   const hookDispose = vi.fn(async () => {})
   const generate = vi.fn(async (_request: { prompt: string }) => ({ text: '{"continuation":"the tests"}' }))
+  const get = vi.fn(async (): Promise<{revert?: { messageID: string }}> => ({}))
   const next = vi.fn(async (input: { sessionID: string; prompt: string }) => {
     const event = { sessionID: input.sessionID, kind: 'generate', request: new Request('https://example.com/v1/responses', {
       method: 'POST', body: JSON.stringify({ input: [{ role: 'user', content: input.prompt }] }),
@@ -115,17 +120,22 @@ async function harness(providerPackage = '@opencode/ai/providers/openai', option
       transform: async (callback: typeof transform) => { transform = callback; return { dispose: formattingDispose } },
       list: async () => { transform(editor); return { data: [model] } },
     },
-    session: { generate: next, hook: async (name: string, callback: typeof httpHook) => {
+    session: { get, generate: next, hook: async (name: string, callback: typeof httpHook) => {
       expect(name).toBe('http.request'); httpHook = callback; return { dispose: hookDispose }
     } },
     rpc,
   } as unknown as Plugin.Context
-  const stop = await registerAutocomplete(context, '/fixture')
+  const stop = await registerAutocomplete(
+    context,
+    '/fixture',
+    undefined,
+    exampleShards === undefined ? undefined : { exampleShards },
+  )
   if (!handlers) throw new Error('RPC was not registered')
   const emitProviderDelta = (streamID: string, delta: string) => {
     for (const handler of providerDeltaHandlers) handler({ data: { streamID, delta } })
   }
-  return { ...handlers, generate, next, dispose, stop, model, requests, httpHook, providerText, providerTextWithSystem, providerTextWithCache, rpcIDs,
+  return { ...handlers, generate, next, get, dispose, stop, model, requests, httpHook, providerText, providerTextWithSystem, providerTextWithCache, rpcIDs,
     emitProviderDelta, emittedDeltas, emittedPresence, replay: () => transform(editor), formattingDispose, hookDispose }
 }
 const input: SuggestInput = { sessionID: 'ses_current', situation: 'Tests pass', text: 'run ', mode: 'typing' }
@@ -138,11 +148,11 @@ test('suggest retrieves history once and deduplicates concurrent warmExamples lo
   const worker = Promise.withResolvers<string>()
   vi.mocked(executeNodeWorker).mockReturnValue(worker.promise)
   try {
-    const warmed = h.warmExamples({ sessionID: input.sessionID, text: input.text }, call())
+    const warmed = h.warmExamples({ sessionID: input.sessionID, text: input.text, situation: input.situation }, call())
     const suggested = h.suggest(input, call())
     expect(executeNodeWorker).toHaveBeenCalledTimes(1)
     expect(executeNodeWorker).toHaveBeenCalledWith('/fixture', {
-      kind: 'prompt-examples', args: { prefix: 'run' }, context: { sessionID: 'ses_current' },
+      kind: 'prompt-examples', args: { prefix: 'run', situation: input.situation }, context: { sessionID: 'ses_current' },
     }, expect.any(AbortSignal))
     worker.resolve(JSON.stringify(examples))
     expect(await warmed).toEqual({ ready: true })
@@ -185,6 +195,43 @@ test('turn-end uses the session model and empty drafts never retrieve style', as
     expect((await h.requests[0]?.json()).text.format).toEqual(autocompleteFormat)
     expect(h.generate).not.toHaveBeenCalled()
     expect(executeNodeWorker).not.toHaveBeenCalled()
+  } finally { await h.stop() }
+})
+
+test('undo uses only the visible turn for idle generation instead of replaying hidden messages', async () => {
+  const h = await harness()
+  try {
+    h.get.mockResolvedValueOnce({ revert: { messageID: 'm_10' } })
+    h.generate.mockResolvedValueOnce({ text: '{"continuation":"push the relay to the fork"}' })
+    const result = await h.suggest({ ...input, situation: 'The relay is local.', text: '', mode: 'next' }, call())
+    expect(result.text).toBe('push the relay to the fork')
+    expect(h.generate.mock.calls[0]?.[0].prompt).toContain('The relay is local.')
+    expect(h.next).not.toHaveBeenCalled()
+  } finally { await h.stop() }
+})
+
+test('a repeated prefix after a turn change gets the current situation examples', async () => {
+  const h = await harness()
+  try {
+    vi.mocked(executeNodeWorker)
+      .mockResolvedValueOnce(JSON.stringify([{ prompt: 'publish the old branch' }]))
+      .mockResolvedValueOnce(JSON.stringify([{ prompt: 'update the docs' }]))
+    await h.suggest({ ...input, situation: 'The old branch is ready to publish.' }, call())
+    await h.suggest({ ...input, situation: 'The branch is live. Only the docs remain.' }, call())
+    const prompt = h.generate.mock.calls[1]?.[0].prompt
+    expect(prompt).toContain('update the docs')
+    expect(prompt).not.toContain('publish the old branch')
+  } finally { await h.stop() }
+})
+
+test('a fork cannot retrieve a later prompt from the source conversation', async () => {
+  const h = await harness()
+  try {
+    const fork = { ...input, visibleOnly: true }
+    await h.suggest(fork, call())
+    await h.refine(fork, call())
+    expect(executeNodeWorker).not.toHaveBeenCalled()
+    expect(h.generate.mock.calls[0]?.[0].prompt).toContain(input.situation)
   } finally { await h.stop() }
 })
 
@@ -317,7 +364,7 @@ test('empty-draft warmExamples caches situation matches so the first keystroke s
     vi.mocked(executeNodeWorker).mockReset()
     vi.mocked(executeNodeWorker)
       .mockResolvedValueOnce(JSON.stringify([{ prompt: 'situation-matched prompt' }]))
-      .mockResolvedValueOnce(JSON.stringify([{ prompt: 'prefix-matched prompt' }]))
+      .mockResolvedValueOnce(JSON.stringify([{ prompt: 'prefix-matched prompt' }, { prompt: 'second' }, { prompt: 'third' }]))
     expect(
       await h.warmExamples({ sessionID: 'ses_current', text: '', situation: longSituation }, call()),
     ).toEqual({ ready: true })
@@ -453,6 +500,65 @@ test('endsWithSentenceTerminator detects finished sentences while ignoring ellip
     text: 'fill that in, no details. Keep it short and casual',
     forks: [39],
   })
+})
+
+test('sharded autocomplete fans out candidate scans in parallel and reuses cached situation embeddings', async () => {
+  const calls: Array<{ phase?: string; shard?: { index: number; count: number }; reuse?: boolean }> = []
+  const h = await harness('@opencode/ai/providers/openai', {}, 3)
+  vi.mocked(executeNodeWorker).mockImplementation(async (_dir, request) => {
+    if (request.kind !== 'prompt-examples') return '[]'
+    const args = request.args
+    calls.push({
+      ...(args.phase ? { phase: args.phase } : {}),
+      ...(args.shard ? { shard: args.shard } : {}),
+      reuse: args.reuseSituation !== undefined,
+    })
+    if (args.phase === 'embed') {
+      return JSON.stringify({
+        model: 'all-minilm',
+        userQueries: args.prefix ? [args.prefix] : [],
+        userVectors: args.prefix ? [[1, 0]] : [],
+        situationQueries: args.reuseSituation?.queries ?? ['The skill edits are done.'],
+        situationVectors: args.reuseSituation?.vectors ?? [[0, 1]],
+      })
+    }
+    const index = args.shard?.index ?? 0
+    return JSON.stringify([
+      {
+        key: `v2:ses_${index}:msg_${index}`,
+        sessionId: `v2:ses_${index}`,
+        directory: '/project',
+        time: 1000 + index,
+        prompt: `push shard ${index}`,
+        assistant: 'Edits are ready.',
+        uSem: 0.7 + index * 0.05,
+        aSem: 0.6,
+        uLex: 0,
+        aLex: 0,
+      },
+    ])
+  })
+  try {
+    const sit = 'The skill edits are done and ready to commit.'
+    await h.warmExamples({ sessionID: 'ses_live', text: '', situation: sit, directory: '/project' }, call())
+    await h.suggest(
+      { sessionID: 'ses_live', mode: 'typing', text: 'if you make changes,', situation: sit, directory: '/project' },
+      call(),
+    )
+    const embeds = calls.filter((c) => c.phase === 'embed')
+    const shards = calls.filter((c) => c.phase === 'candidates')
+    expect(embeds).toEqual([
+      { phase: 'embed', reuse: false },
+      { phase: 'embed', reuse: true },
+    ])
+    expect(shards).toHaveLength(7)
+    const sent = h.generate.mock.calls[0]?.[0]?.prompt ?? ''
+    expect(sent).toContain('"priorExchanges"')
+    expect(sent).toContain('"priorAssistant":"Edits are ready."')
+    expect(sent).toContain('"humanPrompt":"push shard 2"')
+  } finally {
+    await h.stop()
+  }
 })
 
 test('readRepoAgentsMd handles worktree .git files, excludes symlinked global config, preserves nested rules over large roots, and refreshes after TTL', async () => {

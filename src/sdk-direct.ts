@@ -1,5 +1,5 @@
 import { ChatmlRenderer } from './chatml-renderer.js'
-import { qualifyCursor } from './cursor.js'
+import { encodeMessageCursor, qualifyCursor } from './cursor.js'
 import type {
   ReadMode,
   SearchOptions,
@@ -351,7 +351,7 @@ function optionalTimestamp(value: Date | number | string | undefined): number | 
 }
 
 function toSearchHit(row: SearchRow): RecallSearchHit {
-  const cursor = qualifyCursor(row.messageId, row.sourceId)
+  const cursor = encodeMessageCursor(row.messageId, row.sourceId)
   return {
     cursor,
     ...(row.sourceId === undefined ? {} : { sourceId: row.sourceId }),

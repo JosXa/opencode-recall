@@ -165,6 +165,27 @@ export class LexicalIndex {
   public searchUserPrefix(query: string, options: SearchOptions): SearchRow[] {
     const match = buildUserPrefixMatch(query)
     if (match.length === 0) return []
+    return this.#searchRolePartsWithMatch(match, 'user', options)
+  }
+
+  public searchRoleParts(
+    terms: readonly string[],
+    role: 'user' | 'assistant',
+    options: SearchOptions,
+  ): SearchRow[] {
+    const quoted = terms
+      .map((term) => term.replaceAll('"', '').trim())
+      .filter((term) => term.length >= 2)
+      .map((term) => `"${term}"`)
+    if (quoted.length === 0) return []
+    return this.#searchRolePartsWithMatch(quoted.join(' OR '), role, options)
+  }
+
+  #searchRolePartsWithMatch(
+    match: string,
+    role: 'user' | 'assistant',
+    options: SearchOptions,
+  ): SearchRow[] {
     const filters: Filters = {
       ...(options.sessionIds === undefined ? {} : { sessionIds: options.sessionIds }),
       ...(options.after === undefined ? {} : { after: options.after }),
@@ -175,7 +196,7 @@ export class LexicalIndex {
         : { excludeSessionIds: options.excludeSessionIds }),
       ...(options.onlySessionId === undefined ? {} : { onlySessionId: options.onlySessionId }),
     }
-    const params: (string | number)[] = [match]
+    const params: (string | number)[] = [match, role]
     const where = buildFilterClauses(this.#db, filters, params, 'pm')
     params.push(options.limit)
     const rows = this.#db
@@ -194,13 +215,16 @@ export class LexicalIndex {
         from lex_part_fts
         join lex_part_meta pm on pm.rowid = lex_part_fts.rowid
         where lex_part_fts match ?
-          and pm.role = 'user' and pm.source = 'text'
+          and pm.role = ? and pm.source = 'text'
           ${where}
         order by bm25
         limit ?
       `)
       .all(...params)
-    return rows.map((row) => ({ ...rowToSearchRow(row, 'text'), score: 0.55 }))
+    return rows.map((row, rank) => ({
+      ...rowToSearchRow(row, 'text'),
+      score: 1 / (1 + rank * 0.15),
+    }))
   }
 
   public sessionParts(sessionId: string, maxChars: number): SessionPart[] {

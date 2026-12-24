@@ -10,6 +10,32 @@ const snapshot = (text: string, mode: 'typing' | 'next' = 'typing'): PromptSnaps
 afterEach(() => vi.useRealTimers())
 
 test.each([
+  [snapshot('Wait '), 'for the build to finish¦ before merging.', ['for the build to finish', ' before merging.']],
+  [snapshot('Explain '), 'the difference between reads and writes, then give an example.', ['the difference between reads and writes', ', then give an example.']],
+  [snapshot('Check '), 'the logs¦ for all five failed jobs¦, then retry¦.', ['the logs', ' for all five failed jobs', ', then retry.']],
+  [snapshot('', 'next'), '  Review both patches¦ and run the tests.', ['Review both patches', ' and run the tests.']],
+  [{ ...snapshot('Run '), afterCursor: 'before lunch' }, ' both test suites¦ in staging before lunch', ['both test suites ', 'in staging ']],
+  [{ ...snapshot('Run '), afterCursor: ' before lunch' }, 'the tests¦ in staging', ['the tests', ' in staging']],
+  [snapshot('Open '), 'https://example.com/?page=2¦ and check version 1.2.', ['https://example.com/?page=2', ' and check version 1.2.']],
+] as const)('Right keeps each thought intact in %j and preserves all text', async (initial, continuation, expected) => {
+  vi.useFakeTimers()
+  const controller = new AutocompleteController(async input => input.text === initial.text
+    ? normalizeSuggestions(JSON.stringify({ continuation }), input)
+    : { text: '' }, () => {})
+  controller.update(initial)
+  await vi.advanceTimersByTimeAsync(150)
+  let text = initial.text
+  for (const fragment of expected) {
+    expect(controller.fragment).toBe(fragment)
+    text += controller.fragment
+    controller.accepted(text)
+    controller.update({ ...initial, mode: 'typing', text })
+  }
+  expect(controller.preview).toBe('')
+  controller.dispose()
+})
+
+test.each([
   ['For the environment: \n', ['- Dark floor. Keep it matte.', '\n- Soft light', '\n- Fog']],
   ['For the environment: ', ['\n- Dark floor', '\n- Soft light', '\n- Fog']],
   ['Lighting:\n1. ', ['Use warm light. Avoid glare.', '\n2. Add shadows', '\n3. Dim the background']],
@@ -25,7 +51,8 @@ test.each([
   for (const [index, item] of items.entries()) {
     expect(controller.preview).toBe(items.slice(index).join(''))
     expect(controller.sentence).toBe(item)
-    text += controller.sentence
+    expect(controller.fragment).toBe(item)
+    text += controller.fragment
     controller.accepted(text)
     controller.update(snapshot(text))
   }

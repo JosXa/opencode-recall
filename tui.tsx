@@ -22,6 +22,7 @@ import {
   autocompleteErrorMessage,
   isRpcUnavailable,
   type SuggestOutput,
+  situationText,
 } from './src/autocomplete-rpc.js'
 import { submittedText } from './src/prompt-example.js'
 
@@ -37,7 +38,19 @@ const PREPARE_ATTEMPTS = 30
 const PREPARE_RETRY_MS = 2_000
 const reference = /(^|\s)[#@][^\s#@]*$/u
 const command = /^\/\S*$/u
-const wordChunk = /^\s*\S+/u
+const wordChunk = /^\s*\S+(?:\s+$)?/u
+const skillOnly = /^(?:↳ Loaded [\w-]+\s*)+$/u
+
+export function acceptSuggestion(
+  editor: TextareaRenderable,
+  controller: AutocompleteController,
+  accept: 'word' | 'all',
+) {
+  const suffix = controller.preview
+  const chunk = accept === 'word' ? (suffix.match(wordChunk)?.[0] ?? suffix) : controller.fragment
+  editor.insertText(chunk)
+  controller.accepted(editor.getTextRange(0, editor.cursorOffset))
+}
 
 function previousUserText(
   user:
@@ -56,19 +69,31 @@ function replySituation(
     | undefined,
 ): string {
   if (reply?.type !== 'assistant' || !reply.content) return ''
-  return reply.content
+  const text = reply.content
     .flatMap((part) => (part.type === 'text' && part.text ? [part.text] : []))
     .join('\n')
-    .slice(-2000)
+  return situationText(text)
 }
 
-function buildPromptSnapshot(
+function visibleHistory(context: Plugin.Context, sessionID: string) {
+  if (!sessionID) return { messages: [], visibleOnly: false }
+  const session = context.data.session.get(sessionID)
+  const reverted = session?.revert?.messageID
+  const history = context.data.session.message.list(sessionID) ?? []
+  const cutoff = reverted ? history.findIndex((message) => message.id === reverted) : -1
+  return {
+    messages: cutoff < 0 ? history : history.slice(0, cutoff),
+    visibleOnly: !!(session?.fork || session?.revert),
+  }
+}
+
+export function buildPromptSnapshot(
   context: Plugin.Context,
   sessionID: string,
   editor: TextareaRenderable | undefined,
   presence: AutocompletePresence = 'unknown',
 ): PromptSnapshot {
-  const messages = sessionID ? (context.data.session.message.list(sessionID) ?? []) : []
+  const { messages, visibleOnly } = visibleHistory(context, sessionID)
   const reply = messages.findLast(
     (message) =>
       message.type === 'assistant' && message.content.some((part) => part.type === 'text'),
@@ -76,25 +101,37 @@ function buildPromptSnapshot(
   const latest = messages.findLast(
     (message) => message.type === 'user' || message.type === 'assistant',
   )
-  const users = messages.filter((message) => message.type === 'user')
+  const users = messages
+    .filter((message) => message.type === 'user')
+    .filter((message) => !(message.metadata && 'automation' in message.metadata))
+    .filter((message) => !skillOnly.test(message.text))
   const recentUsers = recentUserTexts(users)
   const directory = context.data.location.default()?.directory ?? ''
-  const text = editor?.plainText ?? ''
+  const draft = editor?.plainText ?? ''
+  const text = editor?.getTextRange(0, editor.cursorOffset) ?? ''
+  const afterCursor = draft.slice(text.length)
   const idle = !sessionID || context.data.session.status(sessionID) === 'idle'
   const turnIdle = latest?.type === 'assistant' && idle
   const nextAllowed = turnIdle && (presence === 'unknown' || presence === 'focused')
   return {
     scope: `${sessionID}:${reply?.id ?? 'home'}`,
     sessionID,
+    ...(visibleOnly ? { visibleOnly } : {}),
     situation: replySituation(reply),
     previousUser: previousUserText(users.at(-1)),
     ...(recentUsers.length > 0 ? { recentUsers } : {}),
     ...(directory ? { directory } : {}),
     text,
-    mode: text ? 'typing' : 'next',
+    ...(afterCursor ? { afterCursor } : {}),
+    mode: draft ? 'typing' : 'next',
     presence,
     idle: turnIdle,
-    eligible: eligible(editor, text, nextAllowed),
+    eligible:
+      !!editor &&
+      !editor.hasSelection() &&
+      !foreign(editor, text) &&
+      draft.length <= 4000 &&
+      (draft.length > 0 || nextAllowed),
   }
 }
 
@@ -115,17 +152,6 @@ const foreign = (editor: TextareaRenderable, text: string) =>
   (editor.traits.capture ?? []).includes('navigate') ||
   reference.test(text) ||
   command.test(text)
-
-function eligible(editor: TextareaRenderable | undefined, text: string, next: boolean): boolean {
-  return (
-    !!editor &&
-    !editor.hasSelection() &&
-    editor.getTextRange(0, editor.cursorOffset).length === text.length &&
-    !foreign(editor, text) &&
-    text.length <= 4000 &&
-    (text.length > 0 || next)
-  )
-}
 
 export default Plugin.define({
   id: 'josxa.recall.autocomplete.tui',
@@ -279,19 +305,19 @@ function mountAutocomplete(context: Plugin.Context) {
       }
       function sync() {
         const editor = active()
-        controller.update(snapshot(editor))
+        const state = snapshot(editor)
+        controller.update(state)
         const suffix = controller.preview
         const hint = editor
           ? indicator.update(editor.plainText, controller.generating, performance.now(), !!suffix)
           : false
         syncPlaceholder(editor, suffix || (hint ? '•' : ''))
         color(hint)
-        caret.update(editor, hint && !!anchor)
+        caret.update(editor, hint && !!anchor && !state.afterCursor?.trim())
         if (!(editor && suffix && anchor)) return ghost.hide()
-        ghost.update(editor, suffix, hint, controller.fragment.length)
+        ghost.update(editor, suffix, hint, controller.fragment.length, state.afterCursor)
       }
-      const keypress = (event: KeyEvent) => {
-        const editor = active()
+      const afterKey = (editor: TextareaRenderable | undefined) => {
         const text = editor?.plainText
         // Read edited text after the host handles the key, without waiting
         // for the fallback poll; trailing-space edits keep the pulse running.
@@ -299,25 +325,22 @@ function mountAutocomplete(context: Plugin.Context) {
           if (editor?.plainText === text) indicator.edited(performance.now())
           sync()
         })
-        if (!(editor && controller.suffix && ghost.hasRoom)) return
-        const name = event.name?.toLowerCase()
-        if (name === 'escape') {
-          controller.dismiss()
-          event.preventDefault()
-          event.stopPropagation()
-          return
-        }
+      }
+      const keypress = (event: KeyEvent) => {
+        const editor = active()
+        afterKey(editor)
+        if (!(editor && ghost.hasRoom)) return
         const accept = acceptKey(event)
-        if (!accept) {
-          return
-        }
-        const suffix = controller.preview
-        const chunk =
-          accept === 'word' ? (suffix.match(wordChunk)?.[0] ?? suffix) : controller.fragment
-        editor.insertText(chunk)
-        controller.accepted(editor.plainText)
+        if (!accept && event.name.toLowerCase() !== 'escape') return
+        sync()
+        if (!(controller.suffix && ghost.hasRoom)) return
         event.preventDefault()
         event.stopPropagation()
+        if (!accept) {
+          controller.dismiss()
+          return
+        }
+        acceptSuggestion(editor, controller, accept)
         sync()
       }
       const timer = setInterval(sync, 25)

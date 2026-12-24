@@ -42,8 +42,10 @@ const WARM_MIN_CHARS = 3
 
 type Candidate = {
   scope: string
+  visibleOnly: boolean
   situation: string
   previousUser: string
+  afterCursor: string
   mode: SuggestInput['mode']
   text: string
   ends: readonly number[]
@@ -57,6 +59,8 @@ const leadingSpaces = /^ +/u
 const leadingClausePunct = /^[,;.!?]+\s*/u
 const trailingClausePunct = /[,;.!?]+$/u
 const wordBoundary = /\s/u
+const clauseBreak = /[,;](?=\s+\S)/u
+const finalPunctuation = /^[,;.!?]+\s*$/u
 const sentences = new Intl.Segmenter(undefined, { granularity: 'sentence' })
 
 function separatingSpace(text: string, prefix: string): boolean {
@@ -88,8 +92,10 @@ function sameContext(previous: PromptSnapshot | undefined, state: PromptSnapshot
   return (
     previous?.scope === state.scope &&
     previous.sessionID === state.sessionID &&
+    previous.visibleOnly === state.visibleOnly &&
     previous.situation === state.situation &&
     previous.previousUser === state.previousUser &&
+    previous.afterCursor === state.afterCursor &&
     previous.eligible === state.eligible
   )
 }
@@ -119,11 +125,12 @@ function rebaseCandidate(candidate: Candidate, from: string, to: string): Candid
 }
 
 const cacheKey = (state: PromptSnapshot) =>
-  `${state.scope}\0${state.situation}\0${state.previousUser ?? ''}\0${state.mode}\0${state.text}`
+  `${state.scope}\0${!!state.visibleOnly}\0${state.situation}\0${state.previousUser ?? ''}\0${state.mode}\0${state.text}\0${state.afterCursor ?? ''}`
 
 function requestInput(state: PromptSnapshot): SuggestInput {
   return {
     sessionID: state.sessionID,
+    ...(state.visibleOnly ? { visibleOnly: true } : {}),
     situation: state.situation,
     previousUser: state.previousUser ?? '',
     ...(state.recentUsers && state.recentUsers.length > 0
@@ -131,6 +138,7 @@ function requestInput(state: PromptSnapshot): SuggestInput {
       : {}),
     ...(state.directory ? { directory: state.directory } : {}),
     text: state.text,
+    ...(state.afterCursor ? { afterCursor: state.afterCursor } : {}),
     mode: state.mode,
   }
 }
@@ -143,8 +151,10 @@ function makeCandidate(
   const chunks = [result.text, ...(result.continuations ?? [])]
   return {
     scope: state.scope,
+    visibleOnly: !!state.visibleOnly,
     situation: state.situation,
     previousUser: state.previousUser ?? '',
+    afterCursor: state.afterCursor ?? '',
     mode: state.mode,
     text: chunks.join(''),
     ends: chunks.map((_chunk, index) => chunks.slice(0, index + 1).join('').length),
@@ -165,10 +175,10 @@ export class AutocompleteController {
   readonly #warmThrottleMs: number
   readonly #now: () => number
   #snapshot: PromptSnapshot | undefined
+  #navigating = false
   #pending: AbortController | undefined
   #pendingStreamID: string | undefined
   #pendingState: PromptSnapshot | undefined
-  #streamSeq = 0
   #warmController: AbortController | undefined
   #lastWarmedSession: string | undefined
   #lastWarmedPrefix: string | undefined
@@ -220,6 +230,7 @@ export class AutocompleteController {
   }
 
   public get preview(): string {
+    if (this.#snapshot?.afterCursor?.trim()) return this.suffix
     return this.#continuation(3)
   }
 
@@ -231,20 +242,32 @@ export class AutocompleteController {
     const state = this.#snapshot
     const candidate = this.#candidate
     if (!(state?.eligible && candidate && this.#compatible(state))) return ''
-    if (candidate.mode !== 'typing' || inListItem(candidate.text)) return this.sentence
+    if (inListItem(candidate.text)) return state.afterCursor?.trim() ? this.suffix : this.sentence
     const start = state.text.length
     const remaining = candidate.text.slice(start)
     if (!remaining) return ''
     const lead = leadingClausePunct.exec(remaining)?.[0].length ?? 0
     const bodyStart = start + lead
-    const rawSentenceEnd = this.#sentenceEndAfter(candidate.text, bodyStart)
+    const rawSentenceEnd = state.afterCursor?.trim()
+      ? candidate.text.length
+      : this.#sentenceEndAfter(candidate.text, bodyStart)
     const sentenceEnd =
       rawSentenceEnd < candidate.text.length
         ? trimTrailingPunctEnd(candidate.text, bodyStart, rawSentenceEnd)
         : rawSentenceEnd
-    const nextFork = candidate.forks.find((fork) => fork > bodyStart && fork < sentenceEnd)
-    const end = nextFork ?? sentenceEnd
-    return candidate.text.slice(start, end)
+    const nextFork = candidate.forks.find(
+      (fork) =>
+        fork > bodyStart &&
+        fork < sentenceEnd &&
+        !finalPunctuation.test(candidate.text.slice(fork, sentenceEnd)),
+    )
+    const clause = clauseBreak.exec(candidate.text.slice(bodyStart, sentenceEnd))
+    const end = Math.min(nextFork ?? sentenceEnd, clause ? bodyStart + clause.index : sentenceEnd)
+    const keepSpace =
+      state.afterCursor &&
+      !wordBoundary.test(state.afterCursor[0] ?? '') &&
+      candidate.text[end] === ' '
+    return candidate.text.slice(start, keepSpace ? end + 1 : end)
   }
 
   #sentenceEndAfter(text: string, from: number): number {
@@ -279,7 +302,21 @@ export class AutocompleteController {
     else this.#maybeWarm(state)
   }
 
-  public update(state: PromptSnapshot): void {
+  #duringNavigation(state: PromptSnapshot): boolean {
+    const previous = this.#snapshot
+    if (!state.afterCursor?.trim() || previous?.scope !== state.scope) return false
+    if (previous.text === state.text)
+      return this.#navigating && previous.afterCursor === state.afterCursor
+    return previous.text + (previous.afterCursor ?? '') === state.text + state.afterCursor
+  }
+
+  #withNavigation(input: PromptSnapshot): PromptSnapshot {
+    this.#navigating = this.#duringNavigation(input)
+    return this.#navigating ? { ...input, eligible: false } : input
+  }
+
+  public update(input: PromptSnapshot): void {
+    const state = this.#withNavigation(input)
     const previous = this.#snapshot
     if (sameSnapshot(previous, state)) return
     if (samePresence(previous, state) && this.#carrySpaces(previous, state)) {
@@ -349,6 +386,7 @@ export class AutocompleteController {
   }
 
   #maybeWarmIdle(state: PromptSnapshot): void {
+    if (state.visibleOnly) return
     if (
       !this.#warmExamples ||
       state.mode !== 'next' ||
@@ -377,6 +415,7 @@ export class AutocompleteController {
   }
 
   #maybeWarm(state: PromptSnapshot): void {
+    if (state.visibleOnly || state.afterCursor?.trim()) return
     if (!this.#warmExamples || state.mode !== 'typing' || !state.eligible || !state.sessionID)
       return
     const prefix = promptPrefix(state.text)
@@ -416,7 +455,9 @@ export class AutocompleteController {
         if (!cachedSuggestion) {
           const pending = new AbortController()
           const streamID =
-            this.#streamEnabled && state.mode === 'typing' ? `ac_${++this.#streamSeq}` : undefined
+            this.#streamEnabled && state.mode === 'typing' && !state.afterCursor?.trim()
+              ? crypto.randomUUID()
+              : undefined
           this.#pending = pending
           this.#pendingStreamID = streamID
           this.#pendingState = state
@@ -539,14 +580,7 @@ export class AutocompleteController {
   #showResult(state: PromptSnapshot, result: SuggestOutput): void {
     this.#remember(state, result)
     const current = this.#snapshot ?? state
-    this.#remember(
-      current,
-      {
-        ...result,
-        text: rebaseText(result.text, state.text, current.text),
-      },
-      separatingSpace(result.text, state.text),
-    )
+    this.#carryCached(state, current)
     this.#candidate = {
       ...rebaseCandidate(makeCandidate(state, result), state.text, current.text),
       mode: current.mode,
@@ -555,13 +589,13 @@ export class AutocompleteController {
   }
 
   #carryCached(from: PromptSnapshot, to: PromptSnapshot): void {
+    if (from.text === to.text) return
     const cached = this.#cache.get(cacheKey(from))
-    if (cached)
-      this.#remember(
-        to,
-        { ...cached, text: rebaseText(cached.text, from.text, to.text, cached.separator) },
-        cached.separator,
-      )
+    if (!cached) return
+    const text = rebaseText(cached.text, from.text, to.text, cached.separator)
+    const delta = text.length - cached.text.length
+    const forks = cached.forks?.map((fork) => fork + delta)
+    this.#remember(to, { ...cached, text, ...(forks ? { forks } : {}) }, cached.separator)
   }
 
   #cancel(): void {
@@ -586,8 +620,10 @@ export class AutocompleteController {
     return (
       !!value &&
       value.scope === state.scope &&
+      value.visibleOnly === !!state.visibleOnly &&
       value.situation === state.situation &&
       value.previousUser === (state.previousUser ?? '') &&
+      value.afterCursor === (state.afterCursor ?? '') &&
       value.mode === state.mode &&
       value.text.startsWith(state.text)
     )
@@ -621,6 +657,8 @@ export class AutocompleteController {
     if (
       !(state?.eligible && current && this.#compatible(state)) ||
       this.#prefetch ||
+      state.afterCursor?.trim() ||
+      state.mode === 'next' ||
       !current.text ||
       inListItem(current.text) ||
       current.text.length > 4000
@@ -642,14 +680,7 @@ export class AutocompleteController {
       .then((result) => {
         if (task.controller.signal.aborted || this.#prefetch !== task) return
         this.#remember(future, result)
-        this.#remember(
-          { ...future, text: task.text },
-          {
-            ...result,
-            text: rebaseText(result.text, future.text, task.text),
-          },
-          separatingSpace(result.text, future.text),
-        )
+        this.#carryCached(future, { ...future, text: task.text })
         this.#append(future, result, task.text)
       })
       .catch((error: unknown) => {

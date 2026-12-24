@@ -15,7 +15,16 @@ export interface HistoryCursor {
 }
 
 export function encodeCursor(cursor: HistoryCursor): string {
-  return qualifyCursor(cursor.messageId ?? cursor.sessionId ?? '', cursor.sourceId)
+  return cursor.messageId === undefined
+    ? qualifyCursor(cursor.sessionId ?? '', cursor.sourceId)
+    : encodeMessageCursor(cursor.messageId, cursor.sourceId)
+}
+
+export function encodeMessageCursor(messageId: string, sourceId?: string): string {
+  const value = MESSAGE_ID_PATTERN.test(messageId)
+    ? messageId
+    : Buffer.from(JSON.stringify({ version: 1, messageId })).toString('base64url')
+  return qualifyCursor(value, sourceId)
 }
 
 export function qualifyCursor(value: string, sourceId: string | undefined): string {
