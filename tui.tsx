@@ -40,6 +40,11 @@ const reference = /(^|\s)[#@][^\s#@]*$/u
 const command = /^\/\S*$/u
 const skillOnly = /^(?:↳ Loaded [\w-]+\s*)+$/u
 
+function suggestionKey(event: KeyEvent, midLine = false): 'word' | 'all' | 'dismiss' | undefined {
+  if (event.name.toLowerCase() === 'escape') return 'dismiss'
+  return acceptKey(event, midLine)
+}
+
 export function acceptSuggestion(
   editor: TextareaRenderable,
   controller: AutocompleteController,
@@ -326,18 +331,17 @@ function mountAutocomplete(context: Plugin.Context) {
       const keypress = (event: KeyEvent) => {
         const editor = active()
         afterKey(editor)
-        if (!(editor && ghost.hasRoom)) return
-        const accept = acceptKey(event)
-        if (!accept && event.name.toLowerCase() !== 'escape') return
+        if (!(editor && ghost.hasRoom && suggestionKey(event))) return
         sync()
-        if (!(controller.suffix && ghost.hasRoom)) return
+        const action = suggestionKey(event, controller.midLine)
+        if (!(action && controller.suffix && ghost.hasRoom)) return
         event.preventDefault()
         event.stopPropagation()
-        if (!accept) {
+        if (action === 'dismiss') {
           controller.dismiss()
           return
         }
-        acceptSuggestion(editor, controller, accept)
+        acceptSuggestion(editor, controller, action)
         sync()
       }
       const timer = setInterval(sync, 25)

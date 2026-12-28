@@ -151,7 +151,7 @@ settings.
 
 The preview shows up to three sentences, with the next **Right**-arrow fragment shaded
 brighter than the rest of the preview so the stopping point is visible at a glance.
-Press **Right** to accept the brighter phrase. The model marks places where you
+Press **Right** or **Ctrl+Y** to accept the brighter phrase. The model marks places where you
 might change direction, such as before a condition or another action. For example,
 after `Wait`, one press can add ` for the build to finish` and the next can add
 ` before merging.` After a heading or in a list, Recall can suggest up to three items.
@@ -164,7 +164,7 @@ Longer replies refill as you use the cached chunks.
 Adding, deleting, or replacing trailing spaces preserves the debounce deadline,
 active generation, and cached chunks. Other edits or dismissal cancel the background request.
 Superseded generations abort and close their upstream provider connections.
-**Ctrl+Right** or **Alt+Right** accepts one word. **Enter** submits only
+**Ctrl+Right**, **Alt+Right**, or **Alt+Y** accepts one word. **Enter** submits only
 the text you have typed or accepted. Suggestions hide while you select text,
 use shell mode or open snippets and native menus.
 
@@ -172,9 +172,12 @@ Moving the cursor hides the suggestion so the arrow keys can navigate. If you
 return to the same spot in an unchanged draft and pause for 150 ms, Recall
 shows the cached suggestion again. Press **Escape** to dismiss it.
 When you type, Recall uses both sides of the cursor to suggest a short insertion.
-It shows the suggestion inline if the rest of the line is blank and the
-suggestion fits. Otherwise, look for `↳` below the draft. Recall hides
-insertions too wide for that row. For example, accepting `tests` in
+If the rest of the line is blank and the suggestion fits, Recall shows it inline
+where **Right** and **Ctrl+Y** both accept. Whenever text follows the cursor on
+the same line, such as a closing `)`, quote, backtick, or later words, all arrow
+keys keep moving or selecting text. Recall shows `↳` with a `ctrl+y` hint below
+the draft, and **Ctrl+Y** accepts the phrase while **Alt+Y** accepts one word.
+Recall hides insertions too wide for that row. For example, accepting `tests` in
 `run the unit | before merging` inserts it at `|` and preserves ` before merging`.
 
 At the end of a draft, trailing spaces and blank lines can follow the cursor.

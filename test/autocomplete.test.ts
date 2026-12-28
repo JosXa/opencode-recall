@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, test, vi } from 'vitest'
-import { acceptKey, AutocompleteController, type PromptSnapshot } from '../src/autocomplete-controller.js'
+import { acceptKey, AutocompleteController, hasTextAfterOnLine, type PromptSnapshot } from '../src/autocomplete-controller.js'
 import { autocompleteErrorMessage, type SuggestInput } from '../src/autocomplete-rpc.js'
 import { normalizeSuggestion, normalizeSuggestions, suggestionPrompt } from '../src/autocomplete.js'
 import { HistoryDatabase } from '../src/db.js'
@@ -51,16 +51,48 @@ test.each(['suggest', 'refine', 'prefetch'] as const)('%s displays serialized RP
   controller.dispose()
 })
 
-test('only the Right arrow accepts a suggestion', () => {
-  const key = { name: 'right', shift: false, ctrl: false, meta: false }
-  expect(acceptKey(key)).toBe('all')
-  expect(acceptKey({ ...key, ctrl: true })).toBe('word')
-  expect(acceptKey({ ...key, meta: true })).toBe('word')
-  expect(acceptKey({ ...key, shift: true })).toBeUndefined()
-  expect(acceptKey({ ...key, name: 'tab' })).toBeUndefined()
-  expect(acceptKey({ ...key, name: 'e', ctrl: true })).toBeUndefined()
-  expect(acceptKey({ ...key, name: 'f', ctrl: true })).toBeUndefined()
-  expect(acceptKey({ ...key, name: 'f', meta: true })).toBeUndefined()
+test('Right accepts at line end while Ctrl+Y and Alt+Y accept anywhere including mid-line', () => {
+  const right = { name: 'right', shift: false, ctrl: false, meta: false }
+  const y = { name: 'y', shift: false, ctrl: false, meta: false }
+  expect(acceptKey(right)).toBe('all')
+  expect(acceptKey({ ...right, ctrl: true })).toBe('word')
+  expect(acceptKey({ ...right, meta: true })).toBe('word')
+  expect(acceptKey({ ...right, shift: true })).toBeUndefined()
+  expect(acceptKey({ ...y, ctrl: true })).toBe('all')
+  expect(acceptKey({ ...y, meta: true })).toBe('word')
+  expect(acceptKey(y)).toBeUndefined()
+  expect(acceptKey({ ...y, ctrl: true, meta: true })).toBeUndefined()
+  expect(acceptKey({ ...y, ctrl: true, shift: true })).toBeUndefined()
+  expect(acceptKey({ ...y, ctrl: true, super: true })).toBeUndefined()
+  expect(acceptKey(right, true)).toBeUndefined()
+  expect(acceptKey({ ...right, ctrl: true }, true)).toBeUndefined()
+  expect(acceptKey({ ...right, meta: true }, true)).toBeUndefined()
+  expect(acceptKey({ ...y, ctrl: true }, true)).toBe('all')
+  expect(acceptKey({ ...y, meta: true }, true)).toBe('word')
+  expect(acceptKey({ ...right, name: 'tab' })).toBeUndefined()
+  expect(acceptKey({ ...right, name: 'e', ctrl: true })).toBeUndefined()
+  expect(acceptKey({ ...right, name: 'f', ctrl: true })).toBeUndefined()
+  expect(acceptKey({ ...right, name: 'f', meta: true })).toBeUndefined()
+})
+
+test('hasTextAfterOnLine detects closing delimiters and words on the same line only', () => {
+  for (const after of [')', ']', '}', '`', '"', "'", ' )', 'before lunch', ', then merge\nnext']) {
+    expect(hasTextAfterOnLine(after)).toBe(true)
+  }
+  for (const after of ['', '   ', '\n)', '\n\nAlso lint.', '  \nnext line']) {
+    expect(hasTextAfterOnLine(after)).toBe(false)
+  }
+})
+
+test('controller.midLine reflects whether text follows the cursor on the active line', () => {
+  const controller = new AutocompleteController(async () => ({ text: '' }), () => {})
+  controller.update(snapshot('How would we do this (keep in mind that xyz is true', { afterCursor: ')' }))
+  expect(controller.midLine).toBe(true)
+  controller.update(snapshot('How would we do this (keep in mind that xyz is true)'))
+  expect(controller.midLine).toBe(false)
+  controller.update(snapshot('run ', { afterCursor: '\n\nalso lint' }))
+  expect(controller.midLine).toBe(false)
+  controller.dispose()
 })
 
 test('generation preserves typed text and keeps next actions short', () => {

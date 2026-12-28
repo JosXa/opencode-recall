@@ -150,11 +150,14 @@ export class AutocompleteGhost extends Renderable {
   #showInsertion(editor: TextareaRenderable, fragment: string, after: string) {
     this.#restore()
     const cursor = editor.visualCursor
-    const width = editor.editBuffer.measureText(fragment)
-    const inline = !after.split('\n', 1)[0]?.trim() && cursor.visualCol + width <= editor.width
-    if (!fragment.trim() || (!inline && width + 2 > editor.width)) return this.hide()
+    const inline =
+      !after.split('\n', 1)[0]?.trim() &&
+      cursor.visualCol + editor.editBuffer.measureText(fragment) <= editor.width
+    const shown = inline ? fragment : fragment.trim()
+    const width = editor.editBuffer.measureText(shown)
+    if (!shown.trim() || (!inline && width + 2 > editor.width)) return this.hide()
     this.#insertion = { editor, inline }
-    this.#setContent(fragment, fragment.length)
+    this.#setContent(shown, shown.length)
     this.left = editor.x - (this.parent?.x ?? 0)
     this.top = editor.y + (inline ? cursor.visualRow : editor.height) - (this.parent?.y ?? 0)
     this.width = editor.width
@@ -244,12 +247,18 @@ export class AutocompleteGhost extends Renderable {
     if (this.#insertion && this.hasRoom) {
       const { editor, inline } = this.#insertion
       const cursor = editor.visualCursor
-      buffer.drawText(
-        inline ? this.#content : `↳ ${this.#content}`,
-        editor.screenX + (inline ? cursor.visualCol : 0),
-        editor.screenY + (inline ? cursor.visualRow : editor.height),
-        this.#primaryFg,
-      )
+      const row = editor.screenY + (inline ? cursor.visualRow : editor.height)
+      if (inline) {
+        buffer.drawText(this.#content, editor.screenX + cursor.visualCol, row, this.#primaryFg)
+        return
+      }
+      const prefix = `↳ ${this.#content}`
+      buffer.drawText(prefix, editor.screenX, row, this.#primaryFg)
+      const hint = '  ctrl+y'
+      const prefixWidth = editor.editBuffer.measureText(prefix)
+      if (prefixWidth + hint.length <= editor.width) {
+        buffer.drawText(hint, editor.screenX + prefixWidth, row, this.#fg)
+      }
       return
     }
     const editor = this.#space?.editor

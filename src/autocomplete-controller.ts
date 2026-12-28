@@ -10,12 +10,27 @@ import {
 } from './autocomplete-rpc.js'
 import { promptPrefix } from './prompt-example.js'
 
+export function hasTextAfterOnLine(afterCursor = ''): boolean {
+  const lineEnd = afterCursor.indexOf('\n')
+  const restOfLine = lineEnd < 0 ? afterCursor : afterCursor.slice(0, lineEnd)
+  return restOfLine.trim().length > 0
+}
+
 export function acceptKey(
-  event: Pick<KeyEvent, 'name' | 'shift' | 'ctrl' | 'meta'>,
+  event: Pick<KeyEvent, 'name' | 'shift' | 'ctrl' | 'meta'> &
+    Partial<Pick<KeyEvent, 'option' | 'super' | 'hyper'>>,
+  midLine = false,
 ): 'word' | 'all' | undefined {
-  // Only the Right arrow accepts; OpenCode reserves Tab and the Emacs-style keys.
-  if (event.shift || event.name.toLowerCase() !== 'right') return
-  return event.ctrl || event.meta ? 'word' : 'all'
+  if (event.shift || event.super || event.hyper) return
+  const alt = event.meta || event.option === true
+  const name = event.name.toLowerCase()
+  if (name === 'y') {
+    if (event.ctrl && !alt) return 'all'
+    if (alt && !event.ctrl) return 'word'
+    return
+  }
+  if (midLine || name !== 'right') return
+  return event.ctrl || alt ? 'word' : 'all'
 }
 
 export interface PromptSnapshot extends SuggestInput {
@@ -236,6 +251,10 @@ export class AutocompleteController {
   public get preview(): string {
     if (this.#snapshot?.afterCursor?.trim()) return this.suffix
     return this.#continuation(3)
+  }
+
+  public get midLine(): boolean {
+    return hasTextAfterOnLine(this.#snapshot?.afterCursor)
   }
 
   public get sentence(): string {

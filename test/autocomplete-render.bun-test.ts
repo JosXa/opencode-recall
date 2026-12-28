@@ -101,13 +101,15 @@ test('a middle insertion never covers a later line or shifts the prompt', async 
   renderer.destroy()
 })
 
-test('a same-line insertion previews separately and leaves the right side in place', async () => {
+test('a same-line insertion previews separately with a ctrl+y hint and leaves the right side in place', async () => {
   const { renderer, editor, ghost, rows } = await mount('run  before merging')
   editor.cursorOffset = 4
   await rows()
-  ghost.update(editor, 'the tests', false, 9, ' before merging')
-  expect((await rows()).slice(0, 2)).toEqual(['run  before merging', '↳ the tests'])
+  ghost.update(editor, ' the tests ', false, 11, ' before merging')
+  expect((await rows()).slice(0, 2)).toEqual(['run  before merging', '↳ the tests  ctrl+y'])
   expect(editor.height).toBe(1)
+  ghost.update(editor, 'the twenty four char text', false, 25, ' before merging')
+  expect((await rows()).slice(0, 2)).toEqual(['run  before merging', '↳ the twenty four char text'])
   editor.insertText('the tests')
   ghost.hide()
   expect(editor.plainText).toBe('run the tests before merging')
@@ -166,5 +168,43 @@ test('paints the next Right-arrow fragment brighter than the remaining ghost pre
     const mixed = mixGhostColor(primarySpan.fg, secondarySpan.fg, 0.5)
     expect(mixed.r).toBeGreaterThan(0)
   }
+  setup.renderer.destroy()
+})
+
+test('paints the mid-line ctrl+y hint dimmer than the insertion text', async () => {
+  const setup = await createTestRenderer({ width: 40, height: 6 })
+  const box = new BoxRenderable(setup.renderer, { width: 35, flexDirection: 'column' })
+  const editor = new TextareaRenderable(setup.renderer, {
+    width: 35,
+    minHeight: 1,
+    maxHeight: 4,
+    initialValue: 'check (xyz is true)',
+  })
+  const ghost = new AutocompleteGhost(setup.renderer, {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    visible: false,
+    fg: '#606060',
+    primaryFg: '#b0b0b0',
+    zIndex: 50,
+  })
+  box.add(editor)
+  box.add(ghost)
+  setup.renderer.root.add(box)
+  editor.focus()
+  editor.cursorOffset = 'check (xyz is true'.length
+  await setup.renderOnce()
+  ghost.update(editor, ' and safe', false, 9, ')')
+  await setup.renderOnce()
+  await setup.renderOnce()
+  const frame = setup.captureSpans()
+  const row = frame.lines[1]?.spans ?? []
+  expect(row.map((span) => span.text).join('').trimEnd()).toBe('↳ and safe  ctrl+y')
+  const textSpan = row.find((span) => span.text.includes('and safe'))
+  const hintSpan = row.find((span) => span.text.includes('ctrl+y'))
+  expect(textSpan?.fg).toBeDefined()
+  expect(hintSpan?.fg).toBeDefined()
+  expect(textSpan?.fg).not.toEqual(hintSpan?.fg)
   setup.renderer.destroy()
 })
