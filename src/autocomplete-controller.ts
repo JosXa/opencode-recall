@@ -59,6 +59,9 @@ const leadingSpaces = /^ +/u
 const leadingClausePunct = /^[,;.!?]+\s*/u
 const trailingClausePunct = /[,;.!?]+$/u
 const wordBoundary = /\s/u
+const wordChunk = /^\s*\S+(?:\s+$)?/u
+const startsWithWord = /^[\p{Script=Latin}\d]/u
+const endsWithWord = /[\p{Script=Latin}\d]$/u
 const clauseBreak = /[,;](?=\s+\S)/u
 const finalPunctuation = /^[,;.!?]+\s*$/u
 const sentences = new Intl.Segmenter(undefined, { granularity: 'sentence' })
@@ -176,6 +179,7 @@ export class AutocompleteController {
   readonly #now: () => number
   #snapshot: PromptSnapshot | undefined
   #navigating = false
+  #beforeWord = false
   #pending: AbortController | undefined
   #pendingStreamID: string | undefined
   #pendingState: PromptSnapshot | undefined
@@ -238,6 +242,17 @@ export class AutocompleteController {
     return this.#continuation(1)
   }
 
+  public get word(): string {
+    const preview = this.preview
+    return this.#withSeparator(preview, preview.match(wordChunk)?.[0].length ?? preview.length)
+  }
+
+  #withSeparator(text: string, end: number): string {
+    const after = this.#snapshot?.afterCursor ?? ''
+    const keepSpace = startsWithWord.test(after) && text[end] === ' '
+    return text.slice(0, keepSpace ? end + 1 : end)
+  }
+
   public get fragment(): string {
     const state = this.#snapshot
     const candidate = this.#candidate
@@ -263,11 +278,7 @@ export class AutocompleteController {
     )
     const clause = clauseBreak.exec(candidate.text.slice(bodyStart, sentenceEnd))
     const end = Math.min(nextFork ?? sentenceEnd, clause ? bodyStart + clause.index : sentenceEnd)
-    const keepSpace =
-      state.afterCursor &&
-      !wordBoundary.test(state.afterCursor[0] ?? '') &&
-      candidate.text[end] === ' '
-    return candidate.text.slice(start, keepSpace ? end + 1 : end)
+    return this.#withSeparator(remaining, end - start)
   }
 
   #sentenceEndAfter(text: string, from: number): number {
@@ -302,39 +313,66 @@ export class AutocompleteController {
     else this.#maybeWarm(state)
   }
 
-  #duringNavigation(state: PromptSnapshot): boolean {
+  #trackCursor(state: PromptSnapshot): void {
     const previous = this.#snapshot
-    if (!state.afterCursor?.trim() || previous?.scope !== state.scope) return false
-    if (previous.text === state.text)
-      return this.#navigating && previous.afterCursor === state.afterCursor
-    return previous.text + (previous.afterCursor ?? '') === state.text + state.afterCursor
+    if (previous?.scope === state.scope && previous.afterCursor === state.afterCursor) {
+      if (previous.text !== state.text) this.#navigating = false
+      return
+    }
+    if (previous?.afterCursor?.trim() && this.#candidate && this.suffix) {
+      const { text, forks, refined } = this.#candidate
+      this.#remember(previous, { text, forks, refined })
+    }
+    const after = state.afterCursor ?? ''
+    this.#beforeWord = startsWithWord.test(after) && !endsWithWord.test(state.text)
+    this.#navigating =
+      !!after.trim() &&
+      previous?.scope === state.scope &&
+      previous.text + (previous.afterCursor ?? '') === state.text + after
   }
 
-  #withNavigation(input: PromptSnapshot): PromptSnapshot {
-    this.#navigating = this.#duringNavigation(input)
-    return this.#navigating ? { ...input, eligible: false } : input
+  #restoreInsertion(state: PromptSnapshot): void {
+    if (!state.eligible) return
+    const cached = this.#cache.get(cacheKey(state))
+    if (!cached?.text) return
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined
+      this.#navigating = false
+      this.#candidate = makeCandidate(state, cached, cached.separator)
+      this.#changed()
+    }, this.#debounce)
   }
 
-  public update(input: PromptSnapshot): void {
-    const state = this.#withNavigation(input)
+  public update(state: PromptSnapshot): void {
     const previous = this.#snapshot
     if (sameSnapshot(previous, state)) return
-    if (samePresence(previous, state) && this.#carrySpaces(previous, state)) {
+    if (this.#carrySpaces(previous, state)) {
       this.#maybeWarm(state)
       return
     }
+    this.#trackCursor(state)
     this.#cancel()
     this.#snapshot = state
     // accepted() updates the snapshot itself; other text changes are manual edits.
     if (previous?.text !== state.text || !(state.eligible && this.#compatible(state)))
       this.#cancelPrefetch()
     this.#error = undefined
+    if (this.#navigating) {
+      this.#candidate = undefined
+      this.#restoreInsertion(state)
+      this.#changed()
+      return
+    }
     if (!state.eligible) {
       this.#maybeWarmIdle(state)
       this.#changed()
       return
     }
     this.#warmForState(state)
+    this.#suggest(state, previous)
+  }
+
+  #suggest(state: PromptSnapshot, previous: PromptSnapshot | undefined): void {
     if (this.suffix || this.#prefetch?.text === state.text) {
       if (
         this.#candidate &&
@@ -545,6 +583,7 @@ export class AutocompleteController {
   }
 
   #carrySpaces(previous: PromptSnapshot | undefined, state: PromptSnapshot): boolean {
+    if (this.#navigating || !samePresence(previous, state)) return false
     if (!(previous && state.eligible && sameContext(previous, state))) return false
     const body = previous.text.replace(trailingSpaces, '')
     if (previous.text === state.text || state.text.replace(trailingSpaces, '') !== body)
@@ -578,11 +617,15 @@ export class AutocompleteController {
   }
 
   #showResult(state: PromptSnapshot, result: SuggestOutput): void {
-    this.#remember(state, result)
+    const output =
+      this.#beforeWord && result.text.length > state.text.length && endsWithWord.test(result.text)
+        ? { ...result, text: `${result.text} ` }
+        : result
+    this.#remember(state, output)
     const current = this.#snapshot ?? state
     this.#carryCached(state, current)
     this.#candidate = {
-      ...rebaseCandidate(makeCandidate(state, result), state.text, current.text),
+      ...rebaseCandidate(makeCandidate(state, output), state.text, current.text),
       mode: current.mode,
     }
     this.#error = result.notice

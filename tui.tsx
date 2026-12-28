@@ -38,7 +38,6 @@ const PREPARE_ATTEMPTS = 30
 const PREPARE_RETRY_MS = 2_000
 const reference = /(^|\s)[#@][^\s#@]*$/u
 const command = /^\/\S*$/u
-const wordChunk = /^\s*\S+(?:\s+$)?/u
 const skillOnly = /^(?:↳ Loaded [\w-]+\s*)+$/u
 
 export function acceptSuggestion(
@@ -46,9 +45,7 @@ export function acceptSuggestion(
   controller: AutocompleteController,
   accept: 'word' | 'all',
 ) {
-  const suffix = controller.preview
-  const chunk = accept === 'word' ? (suffix.match(wordChunk)?.[0] ?? suffix) : controller.fragment
-  editor.insertText(chunk)
+  editor.insertText(accept === 'word' ? controller.word : controller.fragment)
   controller.accepted(editor.getTextRange(0, editor.cursorOffset))
 }
 

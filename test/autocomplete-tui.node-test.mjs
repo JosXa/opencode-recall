@@ -7,11 +7,16 @@ import { normalizeSuggestions } from '../dist/src/autocomplete.js'
 const UNAVAILABLE = { type: 'rpc.unavailable', message: 'RPC is unavailable: josxa.recall.autocomplete' }
 const settle = () => new Promise((resolve) => setImmediate(resolve))
 
-test('Right and word acceptance keep the last separator before an existing word', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  for (const keys of [['all'], ['word', 'word']]) {
+for (const [afterCursor, separator] of [
+  ['before lunch', ' '],
+  [' before lunch', ''],
+  [', then merge.', ''],
+  ['\n\nAlso lint.', ''],
+]) {
+  test(`word and phrase acceptance preserve the cursor and ${JSON.stringify(afterCursor)}`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
     const editor = {
-      plainText: 'run before lunch',
+      plainText: 'run ' + afterCursor,
       cursorOffset: 4,
       getTextRange(start, end) { return this.plainText.slice(start, end) },
       insertText(chunk) {
@@ -20,18 +25,29 @@ test('Right and word acceptance keep the last separator before an existing word'
       },
     }
     const controller = new AutocompleteController(
-      async (input) => normalizeSuggestions('{"continuation":"the tests "}', input),
+      async input => normalizeSuggestions('{"continuation":"the tests¦ in staging"}', input),
       () => {},
     )
-    controller.update({ scope: 'home', sessionID: '', situation: '', text: 'run ', afterCursor: 'before lunch', mode: 'typing', eligible: true })
+    t.after(() => controller.dispose())
+    const state = { scope: 'home', sessionID: '', situation: '', text: 'run ', afterCursor, mode: 'typing', eligible: true }
+    controller.update(state)
     t.mock.timers.tick(150)
     await settle()
-    for (const key of keys) acceptSuggestion(editor, controller, key)
-    assert.equal(editor.plainText, 'run the tests before lunch')
+    for (const [key, prefix] of [
+      ['word', 'run the'],
+      ['all', 'run the tests'],
+      ['word', 'run the tests in'],
+      ['word', 'run the tests in staging'],
+    ]) {
+      acceptSuggestion(editor, controller, key)
+      const text = editor.getTextRange(0, editor.cursorOffset)
+      assert.equal(text, prefix + separator)
+      assert.equal(editor.plainText, text + afterCursor)
+      controller.update({ ...state, text })
+    }
     assert.equal(controller.preview, '')
-    controller.dispose()
-  }
-})
+  })
+}
 
 test('undo restores the visible debrief, human prompt and next action even in a fork', () => {
   const reply = `Config deployed.\n${'details '.repeat(900)}\nNeeds you: push the relay to the fork.`

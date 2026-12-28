@@ -168,8 +168,10 @@ Superseded generations abort and close their upstream provider connections.
 the text you have typed or accepted. Suggestions hide while you select text,
 use shell mode or open snippets and native menus.
 
-When you move into existing text, the arrow keys navigate until you edit the
-draft. Recall then uses both sides of the cursor to suggest a short insertion.
+Moving the cursor hides the suggestion so the arrow keys can navigate. If you
+return to the same spot in an unchanged draft and pause for 150 ms, Recall
+shows the cached suggestion again. Press **Escape** to dismiss it.
+When you type, Recall uses both sides of the cursor to suggest a short insertion.
 It shows the suggestion inline if the rest of the line is blank and the
 suggestion fits. Otherwise, look for `↳` below the draft. Recall hides
 insertions too wide for that row. For example, accepting `tests` in
