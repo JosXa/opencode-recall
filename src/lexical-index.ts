@@ -3,10 +3,13 @@ import type { SessionPart } from './passages.js'
 import { dropUmlautDigraphs, foldSpelling } from './spelling.js'
 import type { Database } from './sqlite.js'
 
-const FTS_CANDIDATE_LIMIT = 200
+export const FTS_CANDIDATE_LIMIT = 200
+export const EXCERPT_TOKENS = 48
 const RRF_K = 60
 const MAX_QUERY_TERMS = 20
 const MIN_TERM_LENGTH = 2
+const MIN_PHRASE_WORDS = 3
+const MAX_PHRASE_WORDS = 40
 const SESSION_TEXT_JOIN = '\n'
 
 interface LexicalPartRow {
@@ -19,6 +22,7 @@ interface LexicalPartRow {
   readonly timeCreated: number
   readonly source: string
   readonly text: string
+  readonly excerpt?: string
   readonly bm25: number
 }
 
@@ -138,28 +142,34 @@ export class LexicalIndex {
   }
 
   public search(query: string, options: SearchOptions): SearchRow[] {
-    const match = buildMatchQuery(query, options.matchAll === true)
+    const match = buildMatchQuery(query, options.matchAll === true ? 'all-prefixes' : 'any')
     if (match.length === 0) {
       return []
     }
 
-    const filters: Filters = {
-      ...(options.sessionIds === undefined ? {} : { sessionIds: options.sessionIds }),
-      ...(options.after === undefined ? {} : { after: options.after }),
-      ...(options.before === undefined ? {} : { before: options.before }),
-      ...(options.directory === undefined ? {} : { directory: options.directory }),
-      ...(options.excludeSessionIds === undefined
-        ? {}
-        : { excludeSessionIds: options.excludeSessionIds }),
-      ...(options.onlySessionId === undefined ? {} : { onlySessionId: options.onlySessionId }),
-    }
+    const filters = searchFilters(options)
 
     // Callers that list every match, such as all-terms lookups, ask for more than the default cap.
     const cap = Math.max(FTS_CANDIDATE_LIMIT, options.limit)
     const partRows = this.#searchParts(match, filters, cap)
     const sessionRows = this.#searchSessions(match, filters, cap)
 
-    return this.#fuseAndProject(partRows, sessionRows, options.limit)
+    return [
+      ...(options.matchAll === true ? [] : this.#searchPhrase(query, filters, cap)),
+      ...this.#fuseAndProject(partRows, sessionRows, options.limit),
+    ]
+  }
+
+  #searchPhrase(query: string, filters: Filters, cap: number): SearchRow[] {
+    const phrase = buildPhraseQuery(query)
+    if (phrase.length === 0) return []
+    const rows = this.#searchParts(phrase, filters, cap, true)
+    return [...firstBySession(rows).values()].map((row, rank) => ({
+      ...rowToSearchRow(row, normalizeSource(row.source)),
+      ...(row.excerpt === undefined ? {} : { excerpt: row.excerpt }),
+      phraseMatch: true,
+      score: 1 / (RRF_K + rank + 1),
+    }))
   }
 
   public searchUserPrefix(query: string, options: SearchOptions): SearchRow[] {
@@ -186,18 +196,8 @@ export class LexicalIndex {
     role: 'user' | 'assistant',
     options: SearchOptions,
   ): SearchRow[] {
-    const filters: Filters = {
-      ...(options.sessionIds === undefined ? {} : { sessionIds: options.sessionIds }),
-      ...(options.after === undefined ? {} : { after: options.after }),
-      ...(options.before === undefined ? {} : { before: options.before }),
-      ...(options.directory === undefined ? {} : { directory: options.directory }),
-      ...(options.excludeSessionIds === undefined
-        ? {}
-        : { excludeSessionIds: options.excludeSessionIds }),
-      ...(options.onlySessionId === undefined ? {} : { onlySessionId: options.onlySessionId }),
-    }
     const params: (string | number)[] = [match, role]
-    const where = buildFilterClauses(this.#db, filters, params, 'pm')
+    const where = buildFilterClauses(this.#db, searchFilters(options), params, 'pm')
     params.push(options.limit)
     const rows = this.#db
       .query<LexicalPartRow, (string | number)[]>(`
@@ -581,7 +581,12 @@ export class LexicalIndex {
     return removed
   }
 
-  #searchParts(match: string, filters: Filters, cap: number): readonly LexicalPartRow[] {
+  #searchParts(
+    match: string,
+    filters: Filters,
+    cap: number,
+    withExcerpt = false,
+  ): readonly LexicalPartRow[] {
     const params: (string | number)[] = [match]
     const where = buildFilterClauses(this.#db, filters, params, 'pm')
     params.push(cap)
@@ -597,6 +602,7 @@ export class LexicalIndex {
           pm.time_created as timeCreated,
           pm.source as source,
           lex_part_fts.text as text,
+          ${withExcerpt ? `snippet(lex_part_fts, 0, '', '', '…', ${EXCERPT_TOKENS}) as excerpt,` : ''}
           bm25(lex_part_fts, 1.0, 4.0) as bm25
         from lex_part_fts
         join lex_part_meta pm on pm.rowid = lex_part_fts.rowid
@@ -778,11 +784,13 @@ function batches(values: readonly string[]): readonly string[][] {
   return output
 }
 
+export type TermMatch = 'any' | 'all' | 'all-prefixes'
+
 // FTS5 query sanitiser: drop operators, lowercase, quote each term, OR-join.
 // Quoting blocks accidental syntax (dots, hyphens) and matches the benchmark
 // behaviour that produced the R4 RRF result. All-terms queries AND word
 // prefixes instead; the session table then matches terms across messages.
-function buildMatchQuery(query: string, all: boolean): string {
+export function buildMatchQuery(query: string, mode: TermMatch): string {
   const terms = query
     .normalize('NFC')
     .toLowerCase()
@@ -793,8 +801,15 @@ function buildMatchQuery(query: string, all: boolean): string {
   if (terms.length === 0) {
     return ''
   }
-  const groups = terms.map((term) => matchSpellings(term, all))
-  return groups.join(all ? ' AND ' : ' OR ')
+  const groups = terms.map((term) => matchSpellings(term, mode === 'all-prefixes'))
+  return groups.join(mode === 'any' ? ' OR ' : ' AND ')
+}
+
+/** Consecutive words in order. The last one matches as a prefix because people search while typing. */
+export function buildPhraseQuery(query: string): string {
+  const words = query.normalize('NFC').toLowerCase().split(TOKEN_SPLIT).filter(Boolean)
+  if (words.length < MIN_PHRASE_WORDS) return ''
+  return `"${words.slice(0, MAX_PHRASE_WORDS).join(' ')}"*`
 }
 
 function buildUserPrefixMatch(query: string): string {
@@ -809,12 +824,12 @@ function buildUserPrefixMatch(query: string): string {
   return terms.map((term, index) => matchSpellings(term, index === terms.length - 1)).join(' AND ')
 }
 
-function matchSpellings(term: string, all: boolean): string {
+function matchSpellings(term: string, prefix: boolean): string {
   const quote = (spelling: string) => `"${spelling.replaceAll('"', '""')}"`
   const folded = foldSpelling(term)
   const undotted = dropUmlautDigraphs(folded)
   const spellings = [...new Set([term, folded])].map((spelling) =>
-    all ? `${quote(spelling)}*` : quote(spelling),
+    prefix ? `${quote(spelling)}*` : quote(spelling),
   )
   if (undotted !== folded) spellings.push(quote(undotted))
   return spellings.length === 1 ? (spellings[0] ?? '') : `(${spellings.join(' OR ')})`
@@ -841,11 +856,24 @@ export function prepareSessionFilter(db: Database, sessionIds: readonly string[]
   SESSION_FILTER_CACHE.set(db, sessionIds)
 }
 
-function buildFilterClauses(
+export function searchFilters(options: SearchOptions): Filters {
+  return {
+    ...(options.sessionIds === undefined ? {} : { sessionIds: options.sessionIds }),
+    ...(options.after === undefined ? {} : { after: options.after }),
+    ...(options.before === undefined ? {} : { before: options.before }),
+    ...(options.directory === undefined ? {} : { directory: options.directory }),
+    ...(options.excludeSessionIds === undefined
+      ? {}
+      : { excludeSessionIds: options.excludeSessionIds }),
+    ...(options.onlySessionId === undefined ? {} : { onlySessionId: options.onlySessionId }),
+  }
+}
+
+export function buildFilterClauses(
   db: Database,
   filters: Filters,
   params: (string | number)[],
-  alias: 'pm' | 'sm',
+  alias: 'pm' | 'sm' | 'tool',
 ): string {
   const clauses: string[] = []
   if (filters.sessionIds !== undefined) {

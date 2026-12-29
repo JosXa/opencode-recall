@@ -10,6 +10,30 @@ function externalPartsClause(db: Database, tables: ReadonlySet<string>): string 
       from main.session_part sp where sp.type in ('text', 'tool')`
 }
 
+function legacyToolCalls(schema: string): string {
+  return `
+    select p.id, p.message_id, p.session_id, json_extract(p.data, '$.tool') as tool,
+      json_extract(p.data, '$.state.input') as input, m.time_created, p.time_updated
+    from ${schema}.part p join ${schema}.message m on m.id = p.message_id
+    where json_extract(p.data, '$.type') = 'tool'`
+}
+
+function nativeToolCalls(tables: ReadonlySet<string>): string {
+  const inline = `
+    select m.id || ':tool:' || p.key as id, m.id as message_id, m.session_id,
+      json_extract(p.value, '$.name') as tool, json_extract(p.value, '$.state.input') as input,
+      m.time_created, m.time_updated
+    from main.session_message m, json_each(m.data, '$.content') p
+    where m.type = 'assistant' and json_extract(p.value, '$.type') = 'tool'`
+  if (!tables.has('session_part')) return inline
+  return `${inline} union all
+    select sp.message_id || ':sp:' || printf('%08d', sp.ordinal), sp.message_id, sp.session_id,
+      json_extract(sp.data, '$.name'), json_extract(sp.data, '$.state.input'),
+      m.time_created, sp.time_updated
+    from main.session_part sp join main.session_message m on m.id = sp.message_id
+    where sp.type = 'tool'`
+}
+
 export function installHistorySchema(db: Database, legacyPath?: string): void {
   if (legacyPath !== undefined) {
     const uri = pathToFileURL(legacyPath)
@@ -61,6 +85,7 @@ export function installHistorySchema(db: Database, legacyPath?: string): void {
   if (!native) {
     db.exec(`create temp view session as ${sessions}; create temp view part as ${parts}`)
     db.exec(`create temp view message as ${messages}`)
+    db.exec(`create temp view tool_call as ${legacyToolCalls('main')}`)
     return
   }
   db.function('recall_v2_parts', projectionParts)
@@ -74,7 +99,11 @@ export function installHistorySchema(db: Database, legacyPath?: string): void {
   const oldParts = legacy
     ? `${parts} where session_id not in (select id from main.session_v2) union all `
     : ''
+  const oldToolCalls = legacy
+    ? `${legacyToolCalls(legacySchema)} and p.session_id not in (select id from main.session_v2) union all `
+    : ''
   db.exec(`
+    create temp view tool_call as ${oldToolCalls}${nativeToolCalls(tables)};
     create temp view session as ${oldSessions}
       select s.id, coalesce(s.title, '') as title, s.directory,
         max(s.time_updated, coalesce((select max(m.time_updated) from main.session_message m where m.session_id = s.id), 0)) as time_updated,

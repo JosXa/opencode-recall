@@ -100,9 +100,22 @@ export interface SearchRow {
   readonly timeCreated: number
   readonly text: string
   readonly source?: SearchSource
+  /** Text around the match, for display. */
+  readonly excerpt?: string
+  /** The query words occur in this order without gaps. */
+  readonly phraseMatch?: boolean
 }
 
-export type SearchSource = 'semantic-rescue' | 'session-title' | 'text'
+export type SearchSource = 'semantic-rescue' | 'session-title' | 'text' | 'tool-input'
+
+export interface ToolCallRow {
+  readonly partId: string
+  readonly messageId: string
+  readonly tool: string
+  readonly input: string
+  readonly timeCreated: number
+  readonly sourceUpdated: number
+}
 
 export interface IndexSourceRow extends SearchRow {
   readonly sourceUpdated: number
@@ -547,6 +560,16 @@ export class HistoryDatabase {
       .query<{ readonly sessionId: string }, []>('select id as sessionId from session')
       .all()
       .map((row) => row.sessionId)
+  }
+
+  public readToolCalls(sessionId: string): ToolCallRow[] {
+    return this.#db
+      .query<ToolCallRow, [string]>(`
+        select id as partId, message_id as messageId, coalesce(tool, '') as tool, input,
+          time_created as timeCreated, time_updated as sourceUpdated
+        from tool_call where session_id = ? and input is not null
+      `)
+      .all(sessionId)
   }
 
   public readTextPartsForSessions(sessionIds: readonly string[]): IndexSourceRow[] {

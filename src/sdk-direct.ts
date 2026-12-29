@@ -364,7 +364,7 @@ function toSearchHit(row: SearchRow): RecallSearchHit {
     ...(row.score === undefined ? {} : { score: Number(row.score.toFixed(4)) }),
     timeCreated: row.timeCreated,
     time: new Date(row.timeCreated).toISOString(),
-    text: makeSearchSnippet(row.text),
+    text: makeSearchSnippet(row.excerpt ?? row.text),
     ...(row.source === undefined ? {} : { source: row.source }),
   }
 }

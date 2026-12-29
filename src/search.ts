@@ -9,6 +9,9 @@ const SEMANTIC_RESCUE_LIMIT = 3
 const SEMANTIC_RESCUE_THRESHOLD = 0.62
 const SEMANTIC_RESCUE_MARGIN = 0.03
 const RECALL_META_PENALTY = 100
+const PHRASE_BOOST_PER_WORD = 2
+const MAX_EXACT_PHRASE_BOOST = 10
+const TOOL_INPUT_PENALTY = 1
 const WHITESPACE_REGEX = /\s+/gu
 const META_TITLE_PATTERNS = [
   'mine history topics',
@@ -19,6 +22,7 @@ const META_TITLE_PATTERNS = [
 ] as const
 const META_TEXT_PATTERNS = [
   'expected session',
+  'expectedsessionid',
   'candidate query strings',
   'expanded eval results',
   'real-history',
@@ -108,7 +112,7 @@ export function formatSearchResult(row: SearchRow): HistorySearchResult {
     ...(row.score === undefined ? {} : { score: Number(row.score.toFixed(4)) }),
     ...(row.source === undefined ? {} : { source: row.source }),
     time: new Date(row.timeCreated).toISOString(),
-    text: makeSearchSnippet(row.text),
+    text: makeSearchSnippet(row.excerpt ?? row.text),
   }
 }
 
@@ -119,11 +123,23 @@ function dedupeRows(rows: readonly SearchRow[]): SearchRow[] {
     const key = `${row.sourceId ?? ''}::${row.partId}`
     const existing = byPart.get(key)
 
-    if (existing !== undefined && (existing.score ?? 0) >= (row.score ?? 0)) {
+    if (existing === undefined) {
+      byPart.set(key, row)
       continue
     }
 
-    byPart.set(key, row)
+    const strongest = (existing.score ?? 0) >= (row.score ?? 0) ? existing : row
+    const phrase = [existing, row].find((item) => item.phraseMatch)
+    byPart.set(
+      key,
+      phrase === undefined
+        ? strongest
+        : {
+            ...strongest,
+            phraseMatch: true,
+            ...(phrase.excerpt === undefined ? {} : { excerpt: phrase.excerpt }),
+          },
+    )
   }
 
   return [...byPart.values()]
@@ -184,11 +200,11 @@ function strictScore(row: SearchRow, terms: readonly string[], phrase: string): 
   const directoryMatches = matchedTermCount(directory, terms)
   const totalMatches = matchedTermCount(searchable, terms)
 
-  if (terms.length > 1 && totalMatches < requiredTermMatches(terms)) {
+  if (!row.phraseMatch && terms.length > 1 && totalMatches < requiredTermMatches(terms)) {
     return 0
   }
 
-  if (terms.length === 1 && totalMatches === 0) {
+  if (!row.phraseMatch && terms.length === 1 && totalMatches === 0) {
     return 0
   }
 
@@ -199,10 +215,23 @@ function strictScore(row: SearchRow, terms: readonly string[], phrase: string): 
   const phraseBoost = phrase.length > 0 && searchable.includes(phrase) ? 3 : 0
   const titlePhraseBoost = phrase.length > 0 && title.includes(phrase) ? 5 : 0
   const titleSourceBoost = row.source === 'session-title' ? 2 : 0
+  const exactPhraseBoost = row.phraseMatch
+    ? Math.min(MAX_EXACT_PHRASE_BOOST, PHRASE_BOOST_PER_WORD * (terms.length - 1))
+    : 0
+  const toolInputPenalty = row.source === 'tool-input' ? TOOL_INPUT_PENALTY : 0
   const exactness = titleRatio * 9 + textRatio * 4 + directoryRatio
   const metaPenalty = recallMetaPenalty(title, text)
 
-  return exactness + phraseBoost + titlePhraseBoost + titleSourceBoost + semantic - metaPenalty
+  return (
+    exactness +
+    exactPhraseBoost +
+    phraseBoost +
+    titlePhraseBoost +
+    titleSourceBoost +
+    semantic -
+    toolInputPenalty -
+    metaPenalty
+  )
 }
 
 function scoreCandidate(

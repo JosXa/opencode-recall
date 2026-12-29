@@ -46,6 +46,7 @@ interface OpenSource {
 }
 
 const MAIN_SESSION_IDS_TTL_MS = 15_000
+const MAX_TOOL_EVIDENCE_CHARS = 100_000
 
 export interface PromptQueryEmbeddings {
   readonly model: string
@@ -434,8 +435,13 @@ export class HistorySources {
   ): SessionDigest | undefined {
     const { entry, cursor } = this.#route(value)
     if (cursor.sessionId === undefined) throw new Error('session digest requires a session cursor')
-    const parts = this.#index(entry).sessionParts(cursor.sessionId, maxPartChars)
-    if (parts.length === 0) return undefined
+    const index = this.#index(entry)
+    const chat = index.sessionParts(cursor.sessionId, maxPartChars)
+    if (chat.length === 0) return undefined
+    const parts = [
+      ...chat,
+      ...index.toolInputParts(selection.hitPartIds, MAX_TOOL_EVIDENCE_CHARS),
+    ].sort((left, right) => left.timeCreated - right.timeCreated)
     return digestSession(
       value,
       this.#sources.length > 1 ? entry.source.id : undefined,
