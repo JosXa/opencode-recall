@@ -2082,6 +2082,7 @@ function readCountInChild(path: string): {
   const child = spawn(
     'node',
     [
+      '--disable-warning=ExperimentalWarning',
       '--import',
       'tsx',
       '--input-type=module',
