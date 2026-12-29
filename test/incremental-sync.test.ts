@@ -4,6 +4,7 @@ import { afterEach, describe, expect, test } from 'vitest'
 
 import { HistoryDatabase } from '../src/db.js'
 import type { EmbeddingProvider } from '../src/embedding.js'
+import { LexicalIndex } from '../src/lexical-index.js'
 import { RecallSidecarIndex } from '../src/sidecar.js'
 import { Database } from '../src/sqlite.js'
 
@@ -22,6 +23,47 @@ afterEach(() => {
 })
 
 describe('persisted event-log synchronization', () => {
+  test('leaves the full text index untouched when an event changed no text', () => {
+    const fixture = createFixture()
+    insertSession(fixture.source, 'ses_idle', 'Idle session', 'steady text', 1)
+    appendEvent(fixture.source, 'evt_1', 'ses_idle', 'session.created.1')
+    fixture.sidecar.syncLexicalHistory(fixture.history)
+    const before = readFullTextSegments(fixture.sidecarPath)
+
+    appendEvent(fixture.source, 'evt_2', 'ses_idle', 'session.updated.1')
+    fixture.sidecar.syncLexicalHistory(fixture.history)
+
+    expect(before.length).toBeGreaterThan(0)
+    expect(readFullTextSegments(fixture.sidecarPath)).toEqual(before)
+  })
+
+  test('moves a part to the transcript of its new session', () => {
+    const path = temporaryPath('moved-part')
+    const db = new Database(path)
+    const index = new LexicalIndex(db)
+    const row = {
+      partId: 'part_moved',
+      messageId: 'msg_moved',
+      sessionId: 'ses_old',
+      sessionTitle: 'Old home',
+      directory: '/projects',
+      role: 'user',
+      timeCreated: 1,
+      sourceUpdated: 1,
+      text: 'wandering paragraph',
+    } as const
+    index.reconcileSessions([row], ['ses_old'])
+
+    index.reconcileSessions(
+      [{ ...row, sessionId: 'ses_new', sessionTitle: 'New home' }],
+      ['ses_old', 'ses_new'],
+    )
+
+    expect(index.indexedSessionIds()).toEqual(['ses_new'])
+    expect(index.search('wandering', { limit: 5 }).map((hit) => hit.sessionId)).toEqual(['ses_new'])
+    db.close()
+  })
+
   test('reconciles only changed sessions, including metadata changes and deletions', async () => {
     const fixture = createFixture()
     const provider = new RecordingEmbeddingProvider()
@@ -441,4 +483,20 @@ function removeSqliteFiles(path: string): void {
   rmSync(path, { force: true })
   rmSync(`${path}-shm`, { force: true })
   rmSync(`${path}-wal`, { force: true })
+}
+
+function readFullTextSegments(path: string): string[] {
+  const db = new Database(path, { readonly: true })
+  try {
+    return ['lex_part_fts_data', 'lex_session_fts_data'].flatMap((table) =>
+      db
+        .query<{ readonly segment: string }, []>(
+          `select id || ':' || hex(block) as segment from ${table} order by id`,
+        )
+        .all()
+        .map((row) => row.segment),
+    )
+  } finally {
+    db.close()
+  }
 }
