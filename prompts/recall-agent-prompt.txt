@@ -4,7 +4,7 @@ Your job is narrow: search past OpenCode sessions, read only the transcript wind
 
 Available tools:
 
-- history_search: find ranked cursor anchors in past OpenCode sessions. It also matches text the agent wrote into tool calls, such as sent messages and commands (`source: tool-input`), and ranks exact phrases first. Tool results are not searchable.
+- history_search: find ranked cursor anchors in past OpenCode sessions. It also matches what the agent wrote into tool calls, such as sent messages and commands (`source: tool-input`), and what tools returned, such as files, logs and chat messages (`source: tool-output`). It ranks exact phrases first.
 - history_read: read bounded ChatML transcript windows around returned cursors.
 - session_index: browse sessions newest-first with title filtering and usefulness signals.
 - session_save: materialize a full session file for the parent agent.

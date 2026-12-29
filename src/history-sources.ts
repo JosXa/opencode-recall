@@ -30,6 +30,7 @@ import {
   type SourceOptions,
   sourceAvailable,
 } from './sources.js'
+import { isToolMatch, showToolMatch, toolCallPart } from './tool-call-text.js'
 import type { TranscriptWindow } from './transcript.js'
 
 interface CachedMainSessionIds {
@@ -46,7 +47,7 @@ interface OpenSource {
 }
 
 const MAIN_SESSION_IDS_TTL_MS = 15_000
-const MAX_TOOL_EVIDENCE_CHARS = 100_000
+const TOOL_EXCERPT_LIMIT = 50
 
 export interface PromptQueryEmbeddings {
   readonly model: string
@@ -340,7 +341,7 @@ export class HistorySources {
     }
     return {
       lists: queries.map((query, position) =>
-        rankSearchRows(query, lists[position] ?? [], options.limit),
+        this.#showToolMatches(query, rankSearchRows(query, lists[position] ?? [], options.limit)),
       ),
       ...(features.semantic && embeddings === undefined ? { notice: LEXICAL_FALLBACK_NOTICE } : {}),
     }
@@ -372,14 +373,36 @@ export class HistorySources {
     return {
       // Session-level all-terms matches need not contain every term in their
       // representative row, so the term-score filter would drop them.
-      rows:
+      rows: this.#showToolMatches(
+        query,
         options.matchAll === true
           ? rows.slice(0, options.limit)
           : rankSearchRows(query, rows, options.limit),
+      ),
       ...(features.sync && (features.lexical || features.semantic)
         ? { sync: combineSync(syncResults) }
         : {}),
     }
+  }
+
+  /** Tool text lives only in the history database. Long lists show it for the leading rows. */
+  #showToolMatches(query: string, rows: readonly SearchRow[]): SearchRow[] {
+    const shown = new Set(rows.filter(isToolMatch).slice(0, TOOL_EXCERPT_LIMIT))
+    if (shown.size === 0) return [...rows]
+    const calls = new Map(
+      this.#available().flatMap((entry) => {
+        const own = [...shown].filter(
+          (row) => row.sourceId === undefined || row.sourceId === entry.source.id,
+        )
+        return entry.history
+          .readToolCalls([...new Set(own.map((row) => row.messageId))])
+          .map((call) => [call.partId, call] as const)
+      }),
+    )
+    return rows.map((row) => {
+      const call = shown.has(row) ? calls.get(row.partId) : undefined
+      return call === undefined ? row : showToolMatch(row, call, query)
+    })
   }
 
   public recent(options: SearchOptions): SearchRow[] {
@@ -438,10 +461,12 @@ export class HistorySources {
     const index = this.#index(entry)
     const chat = index.sessionParts(cursor.sessionId, maxPartChars)
     if (chat.length === 0) return undefined
-    const parts = [
-      ...chat,
-      ...index.toolInputParts(selection.hitPartIds, MAX_TOOL_EVIDENCE_CHARS),
-    ].sort((left, right) => left.timeCreated - right.timeCreated)
+    const hits = new Set(selection.hitPartIds)
+    const toolHits = entry.history
+      .readToolCalls(index.toolCallMessageIds(selection.hitPartIds))
+      .filter((call) => hits.has(call.partId))
+      .map(toolCallPart)
+    const parts = [...chat, ...toolHits].sort((left, right) => left.timeCreated - right.timeCreated)
     return digestSession(
       value,
       this.#sources.length > 1 ? entry.source.id : undefined,

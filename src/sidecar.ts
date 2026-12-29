@@ -20,7 +20,7 @@ import {
 } from './lexical-index.js'
 import type { SessionPart } from './passages.js'
 import { Database, type SqliteBindValue } from './sqlite.js'
-import { ToolInputIndex } from './tool-input-index.js'
+import { ToolCallIndex } from './tool-call-index.js'
 
 const INDEX_SCHEMA_VERSION = '3'
 
@@ -35,8 +35,8 @@ const SYNC_BATCH_SIZE = 64
 const MAX_INDEX_TEXT_CHARS = 256
 const SEMANTIC_CANDIDATE_LIMIT = 80
 const LOCK_TTL_MS = 60_000
-const TOOL_INPUT_SYNC_BUDGET_MS = 1_500
-const TOOL_INPUTS_SEEDED_KEY = 'tool_inputs_seeded_v1'
+const TOOL_CALL_SYNC_BUDGET_MS = 1_500
+const TOOL_CALLS_SEEDED_KEY = 'tool_calls_seeded'
 const MAX_KEYWORD_BOOST = 0.2
 const WHITESPACE_REGEX = /\s+/u
 
@@ -80,7 +80,7 @@ export class RecallSidecarIndex {
   readonly #db: Database
   readonly #owner = randomUUID()
   readonly #lexical: LexicalIndex
-  readonly #toolInputs: ToolInputIndex
+  readonly #toolCalls: ToolCallIndex
   #syncActive = false
 
   public constructor(path = defaultSidecarPath()) {
@@ -125,7 +125,7 @@ export class RecallSidecarIndex {
     this.#ensureSourceColumn()
     this.#setMetadata('schema_version', INDEX_SCHEMA_VERSION)
     this.#lexical = new LexicalIndex(this.#db)
-    this.#toolInputs = new ToolInputIndex(this.#db)
+    this.#toolCalls = new ToolCallIndex(this.#db)
   }
 
   public close(): void {
@@ -151,7 +151,7 @@ export class RecallSidecarIndex {
           )
         // Old indexes have no trustworthy source identity and may contain mixed history.
         this.#lexical.sync([], [])
-        this.#toolInputs.clear()
+        this.#toolCalls.clear()
         this.#db.exec("delete from chunk; delete from metadata where key != 'schema_version'")
         this.#setMetadata('source_identity', identity)
       }
@@ -257,7 +257,7 @@ export class RecallSidecarIndex {
           modelChanged,
           () => lockLost || !this.#refreshLock(),
         )
-        return this.#withToolInputs(result, history, start, () => lockLost)
+        return this.#withToolCalls(result, history, start, () => lockLost)
       }
 
       for (let index = 0; index < changes.rows.length; index += SYNC_BATCH_SIZE) {
@@ -291,10 +291,10 @@ export class RecallSidecarIndex {
         if (changes.cursor !== undefined) {
           this.#setEventCursors(changes.cursor)
         }
-        this.#queueToolInputs(history, changes.rows, sessionIds)
+        this.#queueToolCalls(history, changes.rows, sessionIds)
         this.#setMetadata('embedding_model', provider.model)
       }, lockLost)
-      return this.#withToolInputs({ indexedRows, deletedRows }, history, start, () => lockLost)
+      return this.#withToolCalls({ indexedRows, deletedRows }, history, start, () => lockLost)
     } finally {
       clearInterval(lockHeartbeat)
       this.#releaseLock()
@@ -339,7 +339,7 @@ export class RecallSidecarIndex {
     if (
       fingerprint !== undefined &&
       this.#lexical.hasIndexedRows() &&
-      this.#toolInputsCurrent() &&
+      this.#toolCallsCurrent() &&
       this.#getMetadata(LEXICAL_FINGERPRINT_KEY) === fingerprint
     ) {
       return {
@@ -370,7 +370,7 @@ export class RecallSidecarIndex {
           () => lockLost || !this.#refreshLock(),
         )
         if (fingerprint !== undefined) this.#setMetadata(LEXICAL_FINGERPRINT_KEY, fingerprint)
-        return this.#withToolInputs(result, history, start, () => lockLost)
+        return this.#withToolCalls(result, history, start, () => lockLost)
       }
 
       const sessionIds =
@@ -386,33 +386,33 @@ export class RecallSidecarIndex {
         if (changes.cursor !== undefined) {
           this.#setEventCursor('lexical', changes.cursor)
         }
-        this.#queueToolInputs(history, changes.rows, sessionIds)
+        this.#queueToolCalls(history, changes.rows, sessionIds)
         if (fingerprint !== undefined) this.#setMetadata(LEXICAL_FINGERPRINT_KEY, fingerprint)
         return reconciled
       }, lockLost)
-      return this.#withToolInputs(result, history, start, () => lockLost)
+      return this.#withToolCalls(result, history, start, () => lockLost)
     } finally {
       clearInterval(lockHeartbeat)
       this.#releaseLock()
     }
   }
 
-  #toolInputsCurrent(): boolean {
+  #toolCallsCurrent(): boolean {
     return (
-      this.#getMetadata(TOOL_INPUTS_SEEDED_KEY) !== undefined &&
-      this.#toolInputs.nextQueued() === undefined
+      this.#getMetadata(TOOL_CALLS_SEEDED_KEY) !== undefined &&
+      this.#toolCalls.nextQueued() === undefined
     )
   }
 
-  #queueToolInputs(
+  #queueToolCalls(
     history: HistoryDatabase,
     rows: readonly IndexSourceRow[],
     sessionIds: readonly string[],
   ): void {
     const sourceSessionIds = new Set(history.readSessionIds())
-    const removed = this.#toolInputs.indexedSessionIds().filter((id) => !sourceSessionIds.has(id))
-    const seeded = this.#getMetadata(TOOL_INPUTS_SEEDED_KEY) !== undefined
-    this.#toolInputs.enqueue(
+    const removed = this.#toolCalls.indexedSessionIds().filter((id) => !sourceSessionIds.has(id))
+    const seeded = this.#getMetadata(TOOL_CALLS_SEEDED_KEY) !== undefined
+    this.#toolCalls.enqueue(
       new Set([
         ...(seeded ? [] : sourceSessionIds),
         ...rows.map((row) => row.sessionId),
@@ -420,31 +420,28 @@ export class RecallSidecarIndex {
         ...removed,
       ]),
     )
-    this.#setMetadata(TOOL_INPUTS_SEEDED_KEY, 'true')
+    this.#setMetadata(TOOL_CALLS_SEEDED_KEY, 'true')
   }
 
   /** Works through queued sessions for a bounded time, so the first backfill never blocks a search. */
-  #withToolInputs(
+  #withToolCalls(
     synced: { readonly indexedRows: number; readonly deletedRows: number },
     history: HistoryDatabase,
     start: number,
     lockWasLost: () => boolean,
   ): SyncResult {
-    const deadline = performance.now() + TOOL_INPUT_SYNC_BUDGET_MS
+    const deadline = performance.now() + TOOL_CALL_SYNC_BUDGET_MS
     let { indexedRows, deletedRows } = synced
     for (
-      let sessionId = this.#toolInputs.nextQueued();
+      let sessionId = this.#toolCalls.nextQueued();
       sessionId !== undefined && performance.now() < deadline;
-      sessionId = this.#toolInputs.nextQueued()
+      sessionId = this.#toolCalls.nextQueued()
     ) {
       const id = sessionId
-      const calls = history.readToolCalls(id)
-      const result = this.#withOwnedLock(
-        () => this.#toolInputs.reconcileSession(id, calls),
-        lockWasLost(),
-      )
-      indexedRows += result.indexedRows
-      deletedRows += result.deletedRows
+      const changes = this.#toolCalls.changes(id, history.readToolCallVersions(id))
+      const calls = history.readToolCalls(changes.messageIds)
+      indexedRows += this.#withOwnedLock(() => this.#toolCalls.apply(changes, calls), lockWasLost())
+      deletedRows += changes.deletedRows
     }
     return { elapsedMs: performance.now() - start, indexedRows, deletedRows, lockAcquired: true }
   }
@@ -456,7 +453,7 @@ export class RecallSidecarIndex {
   }
 
   public lexicalSearch(query: string, options: SearchOptions): SearchRow[] {
-    return [...this.#lexical.search(query, options), ...this.#toolInputs.search(query, options)]
+    return [...this.#lexical.search(query, options), ...this.#toolCalls.search(query, options)]
   }
 
   public lexicalUserPrefix(query: string, options: SearchOptions): SearchRow[] {
@@ -467,8 +464,8 @@ export class RecallSidecarIndex {
     return this.#lexical.sessionParts(sessionId, maxChars)
   }
 
-  public toolInputParts(partIds: readonly string[], maxChars: number): SessionPart[] {
-    return this.#toolInputs.parts(partIds, maxChars)
+  public toolCallMessageIds(partIds: readonly string[]): string[] {
+    return this.#toolCalls.messageIds(partIds)
   }
 
   public newestActivity(excludeSessionId: string | undefined): number | undefined {
@@ -1051,7 +1048,7 @@ export class RecallSidecarIndex {
     const deletedRows = this.#withOwnedLock(() => {
       const deleted = this.#deleteStaleChunks(partIds)
       this.#lexical.sync([], partIds)
-      this.#queueToolInputs(history, rows, [])
+      this.#queueToolCalls(history, rows, [])
       this.#setMetadata('last_source_updated', String(maxUpdated))
       this.#setMetadata('embedding_model', provider.model)
       return deleted
@@ -1074,7 +1071,7 @@ export class RecallSidecarIndex {
     const { indexedRows, deletedRows } = this.#withOwnedLock(() => {
       const indexed = this.#lexical.sync(rows, undefined).indexedRows
       const deleted = this.#lexical.sync([], ids).deletedRows
-      this.#queueToolInputs(history, rows, [])
+      this.#queueToolCalls(history, rows, [])
       this.#setMetadata('last_lexical_synced', String(maxSourceUpdated(rows, lastSynced ?? 0)))
       return { indexedRows: indexed, deletedRows: deleted }
     }, lockWasLost())

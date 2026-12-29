@@ -4,11 +4,11 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { HistorySources } from '../src/history-sources.js'
 import { Database } from '../src/sqlite.js'
-import { toolCallText } from '../src/tool-input-index.js'
+import { isRecallCall, toolOutputText } from '../src/tool-call-text.js'
 
 const SENTENCE = 'The rule sits at enterprise level and is broader than'
 
-describe('tool input search', () => {
+describe('tool call search', () => {
   let root: string
   let source: Database
   let history: HistorySources
@@ -22,11 +22,11 @@ describe('tool input search', () => {
       .query('insert into session_message values (?, ?, ?, ?, ?, ?, ?)')
       .run(id, sessionId, type, time, time, time, JSON.stringify(data))
   }
-  const toolCall = (name: string, input: unknown) => ({
+  const toolCall = (name: string, input: unknown, output = 'done') => ({
     type: 'tool',
     id: 'call',
     name,
-    state: { status: 'completed', input, content: [{ type: 'text', text: 'toolresultword' }] },
+    state: { status: 'completed', input, content: [{ type: 'text', text: output }] },
   })
   const search = async (query: string, matchAll = false) =>
     (
@@ -38,7 +38,7 @@ describe('tool input search', () => {
     ).rows
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'recall-tool-input-'))
+    root = mkdtempSync(join(tmpdir(), 'recall-tool-call-'))
     time = Date.now() - 1000
     source = new Database(join(root, 'history.db'))
     source.exec(`
@@ -102,12 +102,38 @@ describe('tool input search', () => {
     ])
   })
 
-  test('all-terms lookups cover tool input and tool results stay out of the index', async () => {
+  test('all-terms lookups cover tool input', async () => {
     history.syncLexical()
     expect((await search('secrets enterpr', true)).map((row) => row.sessionId)).toEqual([
       'ses_sent',
     ])
-    expect(await search('toolresultword')).toEqual([])
+  })
+
+  test('finds text the agent only read, below the session that wrote it', async () => {
+    session('ses_read', 'Digest')
+    message('msg_read', 'ses_read', 'assistant', {
+      content: [toolCall('teams', { limit: 5 }, `${'filler '.repeat(500)} Joscha: ${SENTENCE} it`)],
+    })
+    history.syncLexical()
+    const rows = await search(SENTENCE)
+    expect(rows.slice(0, 2).map((row) => [row.sessionId, row.source])).toEqual([
+      ['ses_sent', 'tool-input'],
+      ['ses_read', 'tool-output'],
+    ])
+    expect(rows[1]?.excerpt).toContain(SENTENCE)
+  })
+
+  test('ignores tool output whose matching words are far apart', async () => {
+    session('ses_log', 'Build log')
+    message('msg_log', 'ses_log', 'assistant', {
+      content: [
+        toolCall('shell', { command: 'cat a' }, 'a zebra met another giraffe'),
+        toolCall('shell', { command: 'cat b' }, `walrus ${'line '.repeat(200)} penguin`),
+      ],
+    })
+    history.syncLexical()
+    expect((await search('zebra giraffe'))[0]?.sessionId).toBe('ses_log')
+    expect(await search('walrus penguin')).toEqual([])
   })
 
   test('ranks an exact phrase in chat above scattered words', async () => {
@@ -150,9 +176,9 @@ describe('tool input search', () => {
     history.syncLexical()
     const index = new Database(join(root, 'index.db'))
     index.exec(`
-      delete from lex_tool_fts;
-      delete from lex_tool_meta;
-      delete from metadata where key like 'tool_inputs_seeded%';
+      delete from tool_call_fts;
+      delete from tool_call_meta;
+      delete from metadata where key = 'tool_calls_seeded';
     `)
     index.close()
     history.syncLexical()
@@ -172,11 +198,17 @@ describe('tool input search', () => {
 })
 
 test('skips past recall searches, which repeat the searched words', () => {
-  const code = 'return tools.history_find({ queries: ["enterprise rule"] })'
-  expect(toolCallText('execute', JSON.stringify({ code }))).toBe('')
-  expect(toolCallText('history_search', '{"q":"enterprise rule"}')).toBe('')
-  expect(toolCallText('subagent', '{"agent":"recall","prompt":"enterprise rule"}')).toBe('')
-  expect(toolCallText('subagent', '{"agent":"scout","prompt":"enterprise rule"}')).toContain(
-    'enterprise rule',
-  )
+  const call = (tool: string, input: unknown) =>
+    isRecallCall({ tool, input: JSON.stringify(input), output: 'enterprise rule' })
+  expect(call('execute', { code: 'return tools.history_find({ queries: ["rule"] })' })).toBe(true)
+  expect(call('history_search', { q: 'rule' })).toBe(true)
+  expect(call('subagent', { agent: 'recall', prompt: 'rule' })).toBe(true)
+  expect(call('subagent', { agent: 'scout', prompt: 'rule' })).toBe(false)
+})
+
+test('reads file lines, colored logs and embedded data as plain sentences', () => {
+  const text = (tool: string, output: string) => toolOutputText({ tool, input: null, output })
+  expect(text('read', '1: first half\n2: second half')).toBe('first half second half')
+  expect(text('shell', '\u001b[31mfailed\u001b[0m to build')).toBe('failed to build')
+  expect(text('shell', `before ${'QUJD'.repeat(100)} after`)).toBe('before after')
 })

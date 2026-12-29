@@ -13,23 +13,32 @@ function externalPartsClause(db: Database, tables: ReadonlySet<string>): string 
 function legacyToolCalls(schema: string): string {
   return `
     select p.id, p.message_id, p.session_id, json_extract(p.data, '$.tool') as tool,
-      json_extract(p.data, '$.state.input') as input, m.time_created, p.time_updated
+      json_extract(p.data, '$.state.input') as input,
+      coalesce(json_extract(p.data, '$.state.output'), json_extract(p.data, '$.state.error')) as output,
+      m.time_created, p.time_updated
     from ${schema}.part p join ${schema}.message m on m.id = p.message_id
     where json_extract(p.data, '$.type') = 'tool'`
+}
+
+function nativeToolColumns(data: string): string {
+  return `json_extract(${data}, '$.name') as tool, json_extract(${data}, '$.state.input') as input,
+      coalesce(
+        (select group_concat(json_extract(c.value, '$.text'), char(10))
+          from json_each(${data}, '$.state.content') c),
+        json_extract(${data}, '$.state.error')
+      ) as output`
 }
 
 function nativeToolCalls(tables: ReadonlySet<string>): string {
   const inline = `
     select m.id || ':tool:' || p.key as id, m.id as message_id, m.session_id,
-      json_extract(p.value, '$.name') as tool, json_extract(p.value, '$.state.input') as input,
-      m.time_created, m.time_updated
+      ${nativeToolColumns('p.value')}, m.time_created, m.time_updated
     from main.session_message m, json_each(m.data, '$.content') p
     where m.type = 'assistant' and json_extract(p.value, '$.type') = 'tool'`
   if (!tables.has('session_part')) return inline
   return `${inline} union all
     select sp.message_id || ':sp:' || printf('%08d', sp.ordinal), sp.message_id, sp.session_id,
-      json_extract(sp.data, '$.name'), json_extract(sp.data, '$.state.input'),
-      m.time_created, sp.time_updated
+      ${nativeToolColumns('sp.data')}, m.time_created, sp.time_updated
     from main.session_part sp join main.session_message m on m.id = sp.message_id
     where sp.type = 'tool'`
 }

@@ -101,6 +101,8 @@ class Statement<TResult, TParams extends SqliteBindParams> {
   }
 
   public run(...params: TParams): SqliteRunResult {
+    // Full text indexes leave internal row IDs above 2^53 as the last insert ID.
+    this.#statement.setReadBigInts(true)
     return this.#statement.run(...params)
   }
 }

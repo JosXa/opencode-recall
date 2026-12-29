@@ -104,17 +104,28 @@ export interface SearchRow {
   readonly excerpt?: string
   /** The query words occur in this order without gaps. */
   readonly phraseMatch?: boolean
+  /** The index already proved that every query word occurs, so ranking needs no text. */
+  readonly allTermsMatch?: boolean
 }
 
-export type SearchSource = 'semantic-rescue' | 'session-title' | 'text' | 'tool-input'
+export type SearchSource =
+  | 'semantic-rescue'
+  | 'session-title'
+  | 'text'
+  | 'tool-input'
+  | 'tool-output'
 
-export interface ToolCallRow {
+export interface ToolCallVersion {
   readonly partId: string
   readonly messageId: string
-  readonly tool: string
-  readonly input: string
-  readonly timeCreated: number
   readonly sourceUpdated: number
+}
+
+export interface ToolCallRow extends ToolCallVersion {
+  readonly tool: string
+  readonly input: string | null
+  readonly output: string | null
+  readonly timeCreated: number
 }
 
 export interface IndexSourceRow extends SearchRow {
@@ -562,14 +573,24 @@ export class HistoryDatabase {
       .map((row) => row.sessionId)
   }
 
-  public readToolCalls(sessionId: string): ToolCallRow[] {
+  public readToolCallVersions(sessionId: string): ToolCallVersion[] {
     return this.#db
-      .query<ToolCallRow, [string]>(`
-        select id as partId, message_id as messageId, coalesce(tool, '') as tool, input,
-          time_created as timeCreated, time_updated as sourceUpdated
-        from tool_call where session_id = ? and input is not null
+      .query<ToolCallVersion, [string]>(`
+        select id as partId, message_id as messageId, time_updated as sourceUpdated
+        from tool_call where session_id = ?
       `)
       .all(sessionId)
+  }
+
+  public readToolCalls(messageIds: readonly string[]): ToolCallRow[] {
+    if (messageIds.length === 0) return []
+    return this.#db
+      .query<ToolCallRow, [string]>(`
+        select id as partId, message_id as messageId, coalesce(tool, '') as tool, input, output,
+          time_created as timeCreated, time_updated as sourceUpdated
+        from tool_call where message_id in (select value from json_each(?))
+      `)
+      .all(JSON.stringify(messageIds))
   }
 
   public readTextPartsForSessions(sessionIds: readonly string[]): IndexSourceRow[] {

@@ -11,7 +11,9 @@ const SEMANTIC_RESCUE_MARGIN = 0.03
 const RECALL_META_PENALTY = 100
 const PHRASE_BOOST_PER_WORD = 2
 const MAX_EXACT_PHRASE_BOOST = 10
+const MAX_TOOL_OUTPUT_PHRASE_BOOST = 5
 const TOOL_INPUT_PENALTY = 1
+const TOOL_OUTPUT_PENALTY = 2
 const WHITESPACE_REGEX = /\s+/gu
 const META_TITLE_PATTERNS = [
   'mine history topics',
@@ -22,7 +24,6 @@ const META_TITLE_PATTERNS = [
 ] as const
 const META_TEXT_PATTERNS = [
   'expected session',
-  'expectedsessionid',
   'candidate query strings',
   'expanded eval results',
   'real-history',
@@ -60,7 +61,9 @@ export function rankSearchRows(
   const terms = tokenizeQuery(query)
   const phrase = terms.join(' ')
   const candidates = dedupeRows(rows).map((row) => scoreCandidate(row, terms, phrase))
-  const strictCandidates = candidates.filter((candidate) => candidate.score >= minimumScore(terms))
+  const strictCandidates = candidates.filter(
+    ({ row, score }) => score >= minimumScore(terms) || (row.allTermsMatch === true && score > 0),
+  )
   const rescuedCandidates = semanticRescueCandidates(candidates, strictCandidates, terms)
   const deduped = dedupeCandidates([...strictCandidates, ...rescuedCandidates]).sort(
     (left, right) =>
@@ -199,26 +202,25 @@ function strictScore(row: SearchRow, terms: readonly string[], phrase: string): 
   const textMatches = matchedTermCount(text, terms)
   const directoryMatches = matchedTermCount(directory, terms)
   const totalMatches = matchedTermCount(searchable, terms)
+  const proven = row.phraseMatch === true || row.allTermsMatch === true
 
-  if (!row.phraseMatch && terms.length > 1 && totalMatches < requiredTermMatches(terms)) {
-    return 0
-  }
-
-  if (!row.phraseMatch && terms.length === 1 && totalMatches === 0) {
+  if (!proven && totalMatches < requiredTermMatches(terms)) {
     return 0
   }
 
   const titleRatio = ratio(titleMatches, terms.length)
-  const textRatio = ratio(textMatches, terms.length)
+  const textRatio = row.allTermsMatch ? 1 : ratio(textMatches, terms.length)
   const directoryRatio = ratio(directoryMatches, terms.length)
   const semantic = row.score ?? 0
-  const phraseBoost = phrase.length > 0 && searchable.includes(phrase) ? 3 : 0
+  const phraseBoost = phrase.length > 0 && (row.phraseMatch || searchable.includes(phrase)) ? 3 : 0
   const titlePhraseBoost = phrase.length > 0 && title.includes(phrase) ? 5 : 0
   const titleSourceBoost = row.source === 'session-title' ? 2 : 0
   const exactPhraseBoost = row.phraseMatch
-    ? Math.min(MAX_EXACT_PHRASE_BOOST, PHRASE_BOOST_PER_WORD * (terms.length - 1))
+    ? Math.min(
+        row.source === 'tool-output' ? MAX_TOOL_OUTPUT_PHRASE_BOOST : MAX_EXACT_PHRASE_BOOST,
+        PHRASE_BOOST_PER_WORD * (terms.length - 1),
+      )
     : 0
-  const toolInputPenalty = row.source === 'tool-input' ? TOOL_INPUT_PENALTY : 0
   const exactness = titleRatio * 9 + textRatio * 4 + directoryRatio
   const metaPenalty = recallMetaPenalty(title, text)
 
@@ -229,9 +231,14 @@ function strictScore(row: SearchRow, terms: readonly string[], phrase: string): 
     titlePhraseBoost +
     titleSourceBoost +
     semantic -
-    toolInputPenalty -
+    toolCallPenalty(row) -
     metaPenalty
   )
+}
+
+function toolCallPenalty(row: SearchRow): number {
+  if (row.source === 'tool-output') return TOOL_OUTPUT_PENALTY
+  return row.source === 'tool-input' ? TOOL_INPUT_PENALTY : 0
 }
 
 function scoreCandidate(

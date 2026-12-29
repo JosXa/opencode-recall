@@ -4,12 +4,13 @@ import { dropUmlautDigraphs, foldSpelling } from './spelling.js'
 import type { Database } from './sqlite.js'
 
 export const FTS_CANDIDATE_LIMIT = 200
-export const EXCERPT_TOKENS = 48
+const EXCERPT_TOKENS = 48
 const RRF_K = 60
 const MAX_QUERY_TERMS = 20
 const MIN_TERM_LENGTH = 2
 const MIN_PHRASE_WORDS = 3
 const MAX_PHRASE_WORDS = 40
+const NEARBY_WORDS = 50
 const SESSION_TEXT_JOIN = '\n'
 
 interface LexicalPartRow {
@@ -822,6 +823,18 @@ function buildUserPrefixMatch(query: string): string {
     .slice(0, 6)
   if (terms.length === 0) return ''
   return terms.map((term, index) => matchSpellings(term, index === terms.length - 1)).join(' AND ')
+}
+
+/** All words within one passage. A single word matches anywhere. */
+export function buildNearbyQuery(query: string, prefix: boolean): string {
+  const words = query
+    .normalize('NFC')
+    .toLowerCase()
+    .split(TOKEN_SPLIT)
+    .filter((word) => word.length >= MIN_TERM_LENGTH)
+    .slice(0, MAX_QUERY_TERMS)
+  if (words.length < 2) return buildMatchQuery(query, prefix ? 'all-prefixes' : 'all')
+  return `NEAR(${words.map((word) => `"${word}"${prefix ? '*' : ''}`).join(' ')}, ${NEARBY_WORDS})`
 }
 
 function matchSpellings(term: string, prefix: boolean): string {
