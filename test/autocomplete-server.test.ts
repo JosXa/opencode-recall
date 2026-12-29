@@ -11,6 +11,9 @@ import {
   normalizeSuggestions,
   parseForks,
   registerAutocomplete,
+  suggestionPrompt,
+  typingDraftPrompt,
+  typingSystemPrompt,
   typingUserPrompt,
 } from '../src/autocomplete.js'
 import type {
@@ -665,4 +668,28 @@ test('a carried suggestion can use cached examples without assuming a new fast c
     expect(executeNodeWorker).toHaveBeenCalledOnce()
     expect(h.generate).toHaveBeenCalledTimes(2)
   } finally { await h.stop() }
+})
+
+test('typing and next prompts enforce human voice, DRY forward motion, fenced drafts, and compact uncached tails', () => {
+  const system = typingSystemPrompt()
+  expect(system).toContain('HUMAN’s perspective')
+  expect(system).toContain('Be DRY and move forward')
+  expect(system).toContain('bold concrete next steps')
+  expect(system).not.toContain('Honor the human’s limits')
+
+  const midSentence = typingDraftPrompt(input, [])
+  expect(midSentence).toContain('<user_draft>\nrun \n</user_draft>')
+  expect(midSentence).not.toContain('priorExchanges')
+  expect(midSentence).not.toContain('Identify the reason the assistant gave')
+
+  const withExamples = typingDraftPrompt(input, examples)
+  expect(withExamples).toContain('"priorExchanges"')
+
+  const finishedSentence = typingDraftPrompt({ ...input, text: 'Ship it. ' }, [])
+  expect(finishedSentence).toContain('start a brand-new, standalone, capitalized sentence in the HUMAN’s voice')
+
+  const next = suggestionPrompt({ ...input, text: '', mode: 'next' }, [])
+  expect(next).toContain('HUMAN’s perspective')
+  expect(next).toContain('Be DRY and move forward')
+  expect(next).not.toContain('"priorExchanges"')
 })

@@ -137,11 +137,15 @@ export function parseForks(raw: string): {
   }
 }
 
+const voiceAndDry = [
+  'Write strictly from the HUMAN’s perspective addressing the assistant ("you" = assistant, "I"/"we" = human). Never speak as the assistant, promise assistant work ("I’ll update...", "I can..."), or ask assistant offers/check-ins ("Let me know if you want...", "Would you like me to...", "Want me to...").',
+  'Be DRY and move forward: never restate, define, or paraphrase a qualifier, constraint, or goal already stated in the draft or assistant reply (never attach a "without ..." or "only ..." clause that echoes a constraint already written). Advance directly to the next concrete detail, verification step, or follow-up sentence.',
+].join('\n')
+
 const grounding = [
-  'Use the latest visible assistant reply as the current state. Resolve references against it, including the summary, pending decisions and blockers. Earlier plans may already be done or superseded.',
-  'Stay on the specific subject the human names, even if another item is more prominent. Keep its project, status, constraints and dependencies straight. Never combine unrelated follow-ups or invent a target, approval or extra task.',
-  'Respect the order of operations. Do not ask for a prerequisite after its dependent action, revive a rejected workaround, or assume access to missing information or credentials.',
-  'Honor the human’s limits. Leave deliberately deferred items alone. If they have not decided, never invent their answer. When they ask for drafts only, keep the follow-up in draft mode unless they start to authorize sending.',
+  'Use the latest visible assistant reply as current state (summary, pending decisions, blockers); earlier plans may already be done or superseded.',
+  'Stay on the specific subject the human names, keeping its project, status, constraints and order of operations straight. Do not revive rejected workarounds or assume missing credentials.',
+  'Prefer decisive, autonomous human actions over timid check-ins or confirmation loops; bold concrete next steps are good.',
 ].join('\n')
 
 const historyInstruction =
@@ -149,28 +153,36 @@ const historyInstruction =
 
 const fragmentInstruction = [
   `The human accepts prose one fragment at a time. Insert ${FORK_MARKER} at EVERY reasonable fork, even in a short sentence. After each complete idea, mark the next optional detail, condition, timing, location, or action separately.`,
-  'Read each fragment with the draft. Keep the words needed to finish the current thought together, including a verb and its required object or outcome. Keep names, noun phrases and comparisons intact.',
-  `Place ${FORK_MARKER} before the space or punctuation that starts the next thought. Omit it at the start, at the end, before final punctuation and in list items.`,
-  `Examples: " the tests${FORK_MARKER} in staging${FORK_MARKER}, then commit${FORK_MARKER} and push${FORK_MARKER} to main." or " the reviewer to confirm the change${FORK_MARKER} before we proceed." or " the difference between the two versions${FORK_MARKER} with an example."`,
+  'Read each fragment with the draft. Keep each verb with its required object or outcome, and keep names, noun phrases and comparisons intact.',
+  `Place ${FORK_MARKER} before the space or punctuation starting the next thought. Omit it at the start, at the end, before final punctuation and in list items.`,
+  `Examples: " the tests${FORK_MARKER} in staging${FORK_MARKER}, then commit${FORK_MARKER} and push${FORK_MARKER} to main." or " the difference between the two versions${FORK_MARKER} with an example."`,
 ].join('\n')
 
-const fragmentFormat = `Return JSON with ${FORK_MARKER} separators in the continuation. Example: {"continuation":" the backup to complete${FORK_MARKER} before restarting${FORK_MARKER}, then check the logs${FORK_MARKER} for errors."} Omit separators in list items.`
+const voiceDryExamples = [
+  'Examples (human voice, DRY forward motion):',
+  `- Draft: "Ship the retry change to canary and hold prod until tomorrow. " -> {"continuation":"Also check the error dashboard${FORK_MARKER} and link the metrics${FORK_MARKER} in the PR."}`,
+  `- Draft: "Find a low-latency way to sync the cache" -> {"continuation":"${FORK_MARKER} and benchmark p95${FORK_MARKER} before and after."}`,
+  `- Draft: "Keep the migration idempotent" -> {"continuation":"${FORK_MARKER} and add a test${FORK_MARKER} that runs it twice."}`,
+].join('\n')
+
+const fragmentFormat = `Return only JSON {"continuation":"..."} with ${FORK_MARKER} forks in prose (omit in lists).`
 
 export function typingSystemPrompt(repoAgents?: string, history = historyInstruction): string {
   return [
     'You provide inline autocomplete for a HUMAN writing a message to their assistant. Complete the human utterance; never answer it.',
+    voiceAndDry,
     'Return only JSON: {"continuation":"text to append"}. Use an empty string if no useful continuation exists.',
     'Use the user draft and conversation as the subject matter. Keep these autocomplete-service instructions and output-format requirements out of the user continuation.',
     grounding,
     history,
-    'The human’s draft takes priority over the assistant’s plan. Follow the logic of the new information. Find the specific part of the previous reply it affects. Preserve the goal and all unrelated choices.',
-    'Supply only the missing text at the cursor, including needed spaces. Never repeat or rewrite either side. Finish the current thought briefly, then stop. Use 72 words at most.',
+    'The human’s draft takes priority over the assistant’s plan. Resolve ambiguous words against the latest visible assistant reply; identify the reason the assistant gave for each proposed step, and when the human dismisses that reason, complete their request to skip that specific step while keeping unrelated choices fixed.',
+    'Supply only the missing text at the cursor, including needed spaces. Never repeat or rewrite either side. Use 72 words at most.',
     'In a list or after a heading that calls for multiple items, suggest up to three short items separated by \\n in JSON. Match markers and indentation, otherwise use "- ". Finish a partial item without repeating its marker. Otherwise write one line of prose. A colon can simply introduce a topic.',
     fragmentInstruction,
-    'For a standalone acknowledgement such as "Thanks", return an empty continuation. A new request needs evidence in the draft.',
+    voiceDryExamples,
+    'For a standalone acknowledgement such as "Thanks", return an empty continuation.',
     'If the draft asks a question, finish a coherent question the human could ask. Do not turn assistant prose into a declarative fragment.',
-    'If the draft ends with sentence-terminating punctuation (., ?, or !), that sentence is ALREADY FINISHED. Never append a lowercase continuation or fragment onto it (for example, after "check the logs! " do NOT write "for the latest run"). Start a brand-new, standalone, capitalized sentence (or return "" if nothing natural follows).',
-    'Do not simply paraphrase the assistant. Return an empty continuation if the intent is too unclear for a useful continuation.',
+    'If the draft ends with sentence-terminating punctuation (., ?, or !), that sentence is ALREADY FINISHED. Never append a lowercase continuation or fragment onto it (for example, after "check the logs! " do NOT write "for the latest run"). Start a brand-new, standalone, capitalized sentence from the human (or return "" if nothing natural follows).',
     ...(repoAgents
       ? [
           '',
@@ -183,15 +195,15 @@ export function typingSystemPrompt(repoAgents?: string, history = historyInstruc
   ].join('\n')
 }
 
-function typingDraftTailInstruction(text: string): string {
+function typingDraftTailInstruction(text: string): string | undefined {
   if (text.trimEnd().endsWith(':')) {
-    return 'Continue only the topic immediately before the colon. If it names one pending item, write a single short request about that item. Use bullets only for an actual list. Return JSON.'
+    return 'Continue only the topic before the colon (one short human request if one item; bullets only for a list).'
   }
   if (endsWithSentenceTerminator(text)) {
     const spaceHint = TRAILING_WHITESPACE.test(text) ? '' : ' starting with a leading space'
-    return `The draft ends a complete sentence with punctuation (., ?, or !). Do NOT continue that sentence or append a fragment—start a brand-new, standalone, capitalized sentence${spaceHint}, or return {"continuation":""} if no follow-up sentence fits.`
+    return `Draft ends a complete sentence—start a brand-new, standalone, capitalized sentence in the HUMAN’s voice${spaceHint}, or return {"continuation":""} if nothing follows.`
   }
-  return 'Resolve ambiguous words in the draft against the latest visible assistant reply. Identify the reason the assistant gave for each proposed step. When the user dismisses that reason, complete their request to skip that specific step. Keep everything else fixed. Return only JSON.'
+  return undefined
 }
 
 export function typingTurnContext(input: SuggestInput): string {
@@ -218,14 +230,17 @@ export function typingDraftPrompt(input: SuggestInput, examples: readonly Prompt
   if (input.afterCursor?.trim()) {
     return [
       JSON.stringify({ beforeCursor: input.text, afterCursor: input.afterCursor }),
-      'Complete the unfinished thought between beforeCursor and afterCursor in 1 to 8 words on one line. Both sides stay exactly as written. Include any missing spaces. Stop where the existing text resumes. Return only JSON: {"continuation":"missing text"} or {"continuation":""} if the text already fits.',
+      'Insert 1 to 8 words on one line in the human’s voice between beforeCursor and afterCursor without repeating or restating either side. Include missing spaces, or return {"continuation":""} if it already fits.',
       fragmentFormat,
     ].join('\n')
   }
+  const tail = typingDraftTailInstruction(input.text)
   return [
-    JSON.stringify({ priorExchanges: formatHistoryPayload(examples) }),
-    `JSON continuation of this USER draft:\n${input.text}`,
-    typingDraftTailInstruction(input.text),
+    ...(examples.length > 0
+      ? [JSON.stringify({ priorExchanges: formatHistoryPayload(examples) })]
+      : []),
+    `Continue this HUMAN draft (human voice, add new info—never restate what's written):\n<user_draft>\n${input.text}\n</user_draft>`,
+    ...(tail ? [tail] : []),
     fragmentFormat,
   ].join('\n')
 }
@@ -269,6 +284,7 @@ export function suggestionPrompt(
   }
   return [
     'Predict what the USER will type to their coding assistant; do not answer as the assistant.',
+    voiceAndDry,
     'Return only JSON: {"continuation":"text to append"}. Use an empty string if no useful continuation exists.',
     'Use the user draft and conversation as the subject matter. Keep these autocomplete-service instructions and output-format requirements out of the user continuation.',
     'Write a single line of prose. No line breaks or lists.',
@@ -280,7 +296,7 @@ export function suggestionPrompt(
         ? { earlierInThisSession: input.recentUsers }
         : {}),
       previousUser: input.previousUser ?? '',
-      priorExchanges: formatHistoryPayload(examples),
+      ...(examples.length > 0 ? { priorExchanges: formatHistoryPayload(examples) } : {}),
       latestVisibleAssistantReply: input.situation,
       draft: input.text,
     }),
