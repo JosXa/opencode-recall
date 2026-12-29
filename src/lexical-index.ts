@@ -27,6 +27,19 @@ interface LexicalPartRow {
   readonly bm25: number
 }
 
+interface IndexedPart {
+  readonly rowid: number
+  readonly sessionId: string
+  readonly sessionTitle: string
+  readonly directory: string
+  readonly messageId: string
+  readonly role: string
+  readonly timeCreated: number
+  readonly source: string
+  readonly text: string | null
+  readonly title: string | null
+}
+
 interface LexicalSessionRow {
   readonly sessionId: string
   readonly sessionTitle: string
@@ -78,68 +91,53 @@ export class LexicalIndex {
     rows: readonly IndexSourceRow[],
     sourcePartIds: readonly string[] | undefined,
   ): { indexedRows: number; deletedRows: number } {
-    const affectedSessions = new Set<string>()
-    let indexed = 0
-
-    this.#db.transaction(() => {
+    return this.#db.transaction(() => {
+      const changedSessions = new Set<string>()
+      let indexedRows = 0
       for (const row of rows) {
         const text = normalizeText(row.text)
         if (text.length === 0) {
           continue
         }
-        this.#upsertPart(row, text)
-        affectedSessions.add(row.sessionId)
-        indexed += 1
+        this.#upsertPart(row, text, changedSessions)
+        indexedRows += 1
       }
+
+      const deletedRows =
+        sourcePartIds === undefined ? 0 : this.#removeStale(sourcePartIds, changedSessions)
+      for (const sessionId of changedSessions) this.#rebuildSession(sessionId)
+      return { indexedRows, deletedRows }
     })()
-
-    let deleted = 0
-    if (sourcePartIds !== undefined) {
-      deleted = this.#removeStale(sourcePartIds, affectedSessions)
-    }
-
-    if (affectedSessions.size > 0) {
-      this.#db.transaction(() => {
-        for (const sessionId of affectedSessions) {
-          this.#rebuildSession(sessionId)
-        }
-      })()
-    }
-
-    return { indexedRows: indexed, deletedRows: deleted }
   }
 
   public reconcileSessions(
     rows: readonly IndexSourceRow[],
     sessionIds: readonly string[],
   ): { indexedRows: number; deletedRows: number } {
-    const affectedSessions = new Set(sessionIds)
-    const sourcePartIds = new Set(rows.map((row) => row.partId))
-    let indexedRows = 0
-
-    this.#db.transaction(() => {
+    return this.#db.transaction(() => {
+      const affectedSessions = new Set(sessionIds)
+      const changedSessions = new Set<string>()
+      const sourcePartIds = new Set(rows.map((row) => row.partId))
+      let indexedRows = 0
       for (const row of rows) {
         const text = normalizeText(row.text)
         if (text.length === 0) {
           sourcePartIds.delete(row.partId)
           continue
         }
-        this.#upsertPart(row, text)
+        this.#upsertPart(row, text, changedSessions)
         affectedSessions.add(row.sessionId)
         indexedRows += 1
       }
+
+      const deletedRows = this.#removeStaleForSessions(
+        [...affectedSessions],
+        sourcePartIds,
+        changedSessions,
+      )
+      for (const sessionId of changedSessions) this.#rebuildSession(sessionId)
+      return { indexedRows, deletedRows }
     })()
-
-    const deletedRows = this.#removeStaleForSessions([...affectedSessions], sourcePartIds)
-    if (affectedSessions.size > 0) {
-      this.#db.transaction(() => {
-        for (const sessionId of affectedSessions) {
-          this.#rebuildSession(sessionId)
-        }
-      })()
-    }
-
-    return { indexedRows, deletedRows }
   }
 
   public search(query: string, options: SearchOptions): SearchRow[] {
@@ -355,11 +353,17 @@ export class LexicalIndex {
     `)
   }
 
-  #upsertPart(row: IndexSourceRow, text: string): void {
+  #upsertPart(row: IndexSourceRow, text: string, changedSessions: Set<string>): void {
+    const source = row.source ?? 'text'
     const existing = this.#db
-      .query<{ readonly rowid: number }, [string]>(
-        'select rowid from lex_part_meta where part_id = ?',
-      )
+      .query<IndexedPart, [string]>(`
+        select pm.rowid as rowid, pm.session_id as sessionId, pm.session_title as sessionTitle,
+          pm.directory as directory, pm.message_id as messageId, pm.role as role,
+          pm.time_created as timeCreated, pm.source as source, f.text as text, f.title as title
+        from lex_part_meta pm
+        left join lex_part_fts f on f.rowid = pm.rowid
+        where pm.part_id = ?
+      `)
       .get(row.partId)
 
     if (existing === null) {
@@ -381,7 +385,7 @@ export class LexicalIndex {
           row.messageId,
           row.role,
           row.timeCreated,
-          row.source ?? 'text',
+          source,
         )
       if (inserted === null) {
         return
@@ -391,8 +395,22 @@ export class LexicalIndex {
           'insert into lex_part_fts (rowid, text, title) values (?, ?, ?)',
         )
         .run(inserted.rowid, text, row.sessionTitle)
+      changedSessions.add(row.sessionId)
       return
     }
+
+    const sameText = existing.text === text && existing.title === row.sessionTitle
+    const sameMetadata =
+      existing.sessionId === row.sessionId &&
+      existing.sessionTitle === row.sessionTitle &&
+      existing.directory === row.directory &&
+      existing.messageId === row.messageId &&
+      existing.role === row.role &&
+      existing.timeCreated === row.timeCreated &&
+      existing.source === source
+    if (sameText && sameMetadata) return
+    changedSessions.add(existing.sessionId)
+    changedSessions.add(row.sessionId)
 
     this.#db
       .query<unknown, [string, string, string, string, string, number, string, string]>(`
@@ -413,9 +431,10 @@ export class LexicalIndex {
         row.messageId,
         row.role,
         row.timeCreated,
-        row.source ?? 'text',
+        source,
         row.partId,
       )
+    if (sameText) return
     this.#db
       .query<unknown, [number]>('delete from lex_part_fts where rowid = ?')
       .run(existing.rowid)
@@ -521,7 +540,7 @@ export class LexicalIndex {
       .run(existing.rowid, title, text)
   }
 
-  #removeStale(sourcePartIds: readonly string[], affectedSessions: Set<string>): number {
+  #removeStale(sourcePartIds: readonly string[], changedSessions: Set<string>): number {
     const sourceSet = new Set(sourcePartIds)
     const indexedRows = this.#db
       .query<{ readonly rowid: number; readonly partId: string; readonly sessionId: string }, []>(
@@ -539,7 +558,7 @@ export class LexicalIndex {
         this.#db
           .query<unknown, [number]>('delete from lex_part_meta where rowid = ?')
           .run(row.rowid)
-        affectedSessions.add(row.sessionId)
+        changedSessions.add(row.sessionId)
         removed += 1
       }
     })()
@@ -547,7 +566,11 @@ export class LexicalIndex {
     return removed
   }
 
-  #removeStaleForSessions(sessionIds: readonly string[], sourcePartIds: Set<string>): number {
+  #removeStaleForSessions(
+    sessionIds: readonly string[],
+    sourcePartIds: ReadonlySet<string>,
+    changedSessions: Set<string>,
+  ): number {
     if (sessionIds.length === 0) {
       return 0
     }
@@ -556,8 +579,11 @@ export class LexicalIndex {
     for (const batch of batches(sessionIds)) {
       const placeholders = batch.map(() => '?').join(',')
       const indexedRows = this.#db
-        .query<{ readonly rowid: number; readonly partId: string }, string[]>(`
-          select rowid, part_id as partId
+        .query<
+          { readonly rowid: number; readonly partId: string; readonly sessionId: string },
+          string[]
+        >(`
+          select rowid, part_id as partId, session_id as sessionId
           from lex_part_meta
           where session_id in (${placeholders})
         `)
@@ -574,6 +600,7 @@ export class LexicalIndex {
           this.#db
             .query<unknown, [number]>('delete from lex_part_meta where rowid = ?')
             .run(row.rowid)
+          changedSessions.add(row.sessionId)
           removed += 1
         }
       })()
