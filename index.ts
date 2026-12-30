@@ -24,6 +24,7 @@ import { focusedRead } from './src/focus.js'
 import {
   forwardSessionInterruptions,
   PersistentWorkerPool,
+  SESSION_END_EVENTS,
   SessionWorkerAbortRegistry,
 } from './src/node-worker-client.js'
 import { RecallRuns } from './src/recall-run.js'
@@ -138,7 +139,7 @@ export const RecallPlugin = Plugin.define({
     const eventSubscription = new AbortController()
     let interruptionError: unknown
     const interruptionForwarder = forwardSessionInterruptions(
-      context.event.subscribe({ signal: eventSubscription.signal }),
+      context.event.subscribe({ types: SESSION_END_EVENTS, signal: eventSubscription.signal }),
       workers,
       (sessionID) => {
         runs.end(sessionID)
