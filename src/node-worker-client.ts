@@ -400,12 +400,12 @@ export class SessionWorkerAbortRegistry {
   }
 }
 
-const SESSION_END_EVENTS = new Set([
+export const SESSION_END_EVENTS = [
   'session.execution.succeeded',
   'session.execution.failed',
   'session.execution.interrupted',
   'session.deleted',
-])
+] as const
 
 export async function forwardSessionInterruptions(
   events: AsyncIterable<{ type: string; data?: unknown }>,
@@ -413,7 +413,7 @@ export async function forwardSessionInterruptions(
   onSessionEnd: (sessionID: string) => void = () => undefined,
 ): Promise<void> {
   for await (const event of events) {
-    if (!SESSION_END_EVENTS.has(event.type)) continue
+    if (!SESSION_END_EVENTS.some((type) => type === event.type)) continue
     const data = event.data
     if (typeof data !== 'object' || data === null || !('sessionID' in data)) continue
     if (typeof data.sessionID !== 'string') continue
